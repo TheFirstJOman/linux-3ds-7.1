@@ -11,7 +11,9 @@
 #define pr_fmt(fmt) DRIVER_NAME ": " fmt
 
 #include <linux/io.h>
+#include <linux/atomic.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/mutex.h>
@@ -24,6 +26,7 @@
 #include <linux/interrupt.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
+#include <linux/slab.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-direction.h>
 #include <linux/platform_device.h>
@@ -35,6 +38,94 @@ enum {
 	DMABUF_UNMAPPED = 1,
 	DMABUF_MAPPED = 2,
 };
+
+struct ctr_sdhc_dma_buf {
+	struct device *dma_dev;
+	void *cpu_addr;
+	dma_addr_t dma_addr;
+	size_t size;
+};
+
+static atomic_t ctr_sdhc_cdmactl_reported = ATOMIC_INIT(0);
+
+static void ctr_sdhc_enable_cdmactl(struct device *dev)
+{
+	struct device_node *cfg_np;
+	void __iomem *cfg;
+	u16 before, value, readback;
+
+	cfg_np = of_find_compatible_node(NULL, NULL,
+					 "nintendo,3ds-cfg-syscon");
+	if (!cfg_np) {
+		dev_warn(dev, "CFG syscon node not found\n");
+		return;
+	}
+
+	cfg = of_iomap(cfg_np, 0);
+	of_node_put(cfg_np);
+	if (!cfg) {
+		dev_warn(dev, "could not map CFG syscon\n");
+		return;
+	}
+
+	before = readw(cfg + 0x10c);
+	value = before | BIT(4);
+	if (value != before)
+		writew(value, cfg + 0x10c);
+	readback = readw(cfg + 0x10c);
+	iounmap(cfg);
+
+	dev_info(dev,
+		 "CFG11_CDMA_CNT: before=%04X write=%04X readback=%04X WiFi_DMA(bit4)=%u SDIO3_DMA(bit5)=%u\n",
+		 before, value, readback,
+		 !!(readback & BIT(4)), !!(readback & BIT(5)));
+}
+
+static void ctr_sdhc_free_dma_buf(void *data)
+{
+	struct ctr_sdhc_dma_buf *buf = data;
+
+	dma_free_coherent(buf->dma_dev, buf->size,
+			  buf->cpu_addr, buf->dma_addr);
+	kfree(buf);
+}
+
+static int ctr_sdhc_alloc_dma_buf(struct device *dev,
+				  struct ctr_sdhc *host)
+{
+	struct ctr_sdhc_dma_buf *buf;
+	struct device *dma_dev;
+	int err;
+
+	dma_dev = dmaengine_get_dma_device(host->dma_chan);
+	if (!dma_dev)
+		return -ENODEV;
+
+	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	buf->dma_dev = dma_dev;
+	buf->size = host->bounce_size;
+	buf->cpu_addr = dma_alloc_coherent(dma_dev, buf->size,
+					   &buf->dma_addr, GFP_KERNEL);
+	if (!buf->cpu_addr) {
+		kfree(buf);
+		return -ENOMEM;
+	}
+
+	err = devm_add_action_or_reset(dev, ctr_sdhc_free_dma_buf, buf);
+	if (err)
+		return err;
+
+	host->bounce = buf->cpu_addr;
+	host->bounce_dma = buf->dma_addr;
+
+	dev_info(dev, "DMA bounce: device=%s dma=%pad size=%zu\n",
+		 dev_name(dma_dev), &host->bounce_dma, host->bounce_size);
+
+	return 0;
+}
 
 #define SDHC_ERRMASK \
 	(SDHC_ERR_BAD_CMD | SDHC_ERR_CRC_FAIL | SDHC_ERR_STOP_BIT | \
@@ -71,6 +162,7 @@ static int ctr_sdhc_reset(struct ctr_sdhc *host)
 	/* reset controller */
 	ctr_sdhc_reg16_set(host, SDHC_SOFTRESET, 0);
 	ctr_sdhc_reg16_set(host, SDHC_SOFTRESET, 1);
+	host->app_cmd_pending = false;
 
 	/*
 	 * select the socket the card is actually wired to: the TMIO core
@@ -80,13 +172,17 @@ static int ctr_sdhc_reset(struct ctr_sdhc *host)
 	stat = ctr_sdhc_reg32_get(host, SDHC_IRQ_STAT);
 	/* the card is detected on the alternate (port 1) card-detect signal
 	 * on this unit, so route commands/data there */
-	portsel = (!(stat & SDHC_STAT_CARDPRESENT) &&
-		   (stat & SDHC_STAT_CARDPRESENT_A)) ? 1 : 0;
+	portsel = 0;
 	dev_dbg(host->dev, "reset: IRQ_STAT=%08X selecting port %d\n",
 		stat, portsel);
 
 	/* clear registers */
 	ctr_sdhc_reg16_set(host, SDHC_CARD_PORTSEL, portsel);
+	dev_info(host->dev,
+		"SDHC reset: IRQ_STAT=%08X selected_port=%u PORTSEL=%04X CLKCTL=%04X\n",
+		stat, portsel,
+		ctr_sdhc_reg16_get(host, SDHC_CARD_PORTSEL),
+		ctr_sdhc_reg16_get(host, SDHC_CARD_CLKCTL));
 	ctr_sdhc_reg16_set(host, SDHC_CARD_CLKCTL, 0);
 	ctr_sdhc_reg32_set(host, SDHC_ERROR_STATUS, 0);
 	ctr_sdhc_reg16_set(host, SDHC_STOP_INTERNAL, 0);
@@ -97,14 +193,19 @@ static int ctr_sdhc_reset(struct ctr_sdhc *host)
 	ctr_sdhc_reg16_set(host, SDHC_DATA32_BLK_CNT, 0);
 	ctr_sdhc_reg16_set(host, SDHC_DATA32_BLK_LEN, 0);
 
-	/* always use the 32bit FIFO (DMA data path) */
-	ctr_sdhc_reg16_set(host, SDHC_DATA_CTL, SDHC_DATA_CTL_WORD_FIFO_EN);
-	ctr_sdhc_reg16_set(host, SDHC_DATA32_CTL,
-			   SDHC_DATA32_CTL_WORD_FIFO_EN |
-			   SDHC_DATA32_CTL_WORD_FIFO_CLR);
+	if (host->fifo_addr == 0x10300000) {
+		ctr_sdhc_reg16_set(host, SDHC_DATA_CTL, 0);
+		ctr_sdhc_reg16_set(host, SDHC_DATA32_CTL, 0);
+	} else {
+		ctr_sdhc_reg16_set(host, SDHC_DATA_CTL,
+				   SDHC_DATA_CTL_WORD_FIFO_EN);
+		ctr_sdhc_reg16_set(host, SDHC_DATA32_CTL,
+				   SDHC_DATA32_CTL_WORD_FIFO_EN |
+				   SDHC_DATA32_CTL_WORD_FIFO_CLR);
+	}
 
 	/* set interrupt masks */
-	ctr_sdhc_reg32_set(host, SDHC_IRQ_MASK, ~SDHC_IRQMASK);
+	ctr_sdhc_reg32_set(host, SDHC_IRQ_MASK, ~(SDHC_IRQMASK | SDHC_STAT_RX_READY | SDHC_STAT_TX_REQUEST));
 	ctr_sdhc_reg32_set(host, SDHC_IRQ_STAT, ~SDHC_IRQMASK);
 
 	ctr_sdhc_reg16_set(host, SDHC_CARD_OPTION, SDHC_DEFAULT_CARDOPT);
@@ -118,8 +219,37 @@ static int ctr_sdhc_set_clk_opt(struct ctr_sdhc *host, u16 clk, u16 opt)
 	return 0;
 }
 
+static u32 ctr_sdhc_irqstat_get(struct ctr_sdhc *host);
+
 static int ctr_sdhc_send_cmdarg(struct ctr_sdhc *host, u16 cmd, u32 arg)
 {
+	u32 sdio_addr = (arg >> 9) & 0x1ffff;
+	if (host->fifo_addr == 0x10322000 &&
+	    (cmd & SDHC_CMD_MASK) == SD_IO_RW_EXTENDED)
+		dev_dbg(host->dev,
+			 "SDIO CMD53 ISSUE: cmdreg=%04X arg=%08X IRQ=%08X ERR=%08X DATA_CTL=%04X FIFO32=%04X BLK=%04X/%04X\n",
+			 cmd, arg, ctr_sdhc_irqstat_get(host),
+			 ctr_sdhc_reg32_get(host, SDHC_ERROR_STATUS),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA_CTL),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA32_CTL),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_LEN),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_CNT));
+
+
+	if (host->fifo_addr == 0x10322000 &&
+	    (cmd & SDHC_CMD_MASK) == SD_IO_RW_EXTENDED &&
+	    sdio_addr == 0x405)
+		dev_dbg(host->dev,
+			 "SDIO LOOKAHEAD CMD53: cmd=%04X arg=%08X rw=%u fn=%u block=%u incr=%u addr=%05X count=%u IRQ=%08X ERR=%08X DATA_CTL=%04X DATA32=%04X BLK=%04X/%04X\n",
+			 cmd, arg, (arg >> 31) & 1, (arg >> 28) & 7,
+			 (arg >> 27) & 1, (arg >> 26) & 1, sdio_addr,
+			 arg & 0x1ff, ctr_sdhc_irqstat_get(host),
+			 ctr_sdhc_reg32_get(host, SDHC_ERROR_STATUS),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA_CTL),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA32_CTL),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_LEN),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_CNT));
+
 	ctr_sdhc_reg32_set(host, SDHC_CMD_PARAM, arg);
 	ctr_sdhc_reg16_set(host, SDHC_CMD, cmd);
 	return 0;
@@ -154,9 +284,32 @@ static u32 ctr_sdhc_irqstat_get(struct ctr_sdhc *host)
 	return ctr_sdhc_reg32_get(host, SDHC_IRQ_STAT);
 }
 
+static atomic_t ctr_sdhc_dataend_ack_count = ATOMIC_INIT(0);
+
 static int ctr_sdhc_irqstat_ack(struct ctr_sdhc *host, u32 ack)
 {
-	ctr_sdhc_reg32_set(host, SDHC_IRQ_STAT, ~ack);
+	u32 write_value = ~ack;
+
+	ctr_sdhc_reg32_set(host, SDHC_IRQ_STAT, write_value);
+
+	if (host->fifo_addr == 0x10300000 &&
+	    (ack & SDHC_STAT_DATA_END)) {
+		int sequence = atomic_inc_return(&ctr_sdhc_dataend_ack_count);
+
+		if (sequence <= 8) {
+			u32 readback = ctr_sdhc_irqstat_get(host);
+
+			dev_warn(host->dev,
+				 "SDHC DATA_END ACK #%d: ack=%08X write=%08X readback=%08X PIO_ACTIVE=%u PIO=%zu/%zu MRQ=%u STOP=%04X B16=%04X/%04X\n",
+				 sequence, ack, write_value, readback,
+				 host->pio_active, host->pio_bytes, host->pio_len,
+				 !!host->mrq,
+				 ctr_sdhc_reg16_get(host, SDHC_STOP_INTERNAL),
+				 ctr_sdhc_reg16_get(host, SDHC_DATA16_BLK_LEN),
+				 ctr_sdhc_reg16_get(host, SDHC_DATA16_BLK_CNT));
+		}
+	}
+
 	return 0;
 }
 
@@ -256,6 +409,12 @@ static void ctr_sdhc_check_done(struct ctr_sdhc *host, int err)
 	 * on a command with no data phase).
 	 */
 	if ((stat & expected) != expected && err >= 0) {
+		dev_dbg(host->dev,
+			 "SDHC WAIT: cmd=%u stat=%08x expected=%08x missing=%08x bytes=%zu cookie=%d\n",
+			 mrq->cmd ? mrq->cmd->opcode : 0xff,
+			 stat, expected, expected & ~stat,
+			 mrq->data ? (size_t)mrq->data->blksz * mrq->data->blocks : 0,
+			 host->dma_cookie);
 		spin_unlock_irqrestore(&host->done_lock, flags);
 		return;
 	}
@@ -269,6 +428,18 @@ static void ctr_sdhc_check_done(struct ctr_sdhc *host, int err)
 
 	spin_unlock_irqrestore(&host->done_lock, flags);
 
+	if (host->fifo_addr == 0x10300000)
+		dev_dbg(host->dev,
+			 "SDHC COMPLETE: cmd=%u arg=%08x retries=%u result=%d stat=%08x expected=%08x bytes=%u/%zu cmd_err=%d data_err=%d\n",
+			 mrq->cmd ? mrq->cmd->opcode : 0xff,
+			 mrq->cmd ? mrq->cmd->arg : 0,
+			 mrq->cmd ? mrq->cmd->retries : 0,
+			 err, stat, expected,
+			 mrq->data ? mrq->data->bytes_xfered : 0,
+			 mrq->data ? (size_t)mrq->data->blksz * mrq->data->blocks : 0,
+			 mrq->cmd ? mrq->cmd->error : 0,
+			 mrq->data ? mrq->data->error : 0);
+
 	/*
 	 * Done outside done_lock and safe because we own the request
 	 * (SDHC_FULL_DONE claimed above): on error a pending DMA may still be
@@ -278,12 +449,15 @@ static void ctr_sdhc_check_done(struct ctr_sdhc *host, int err)
 	if (mrq->data) {
 		struct mmc_data *data = mrq->data;
 
-		if (err < 0)
-			dmaengine_terminate_async(host->dma_chan);
-		else if (data->flags & MMC_DATA_READ)
+		if (err < 0) {
+			if (!host->pio_active)
+				dmaengine_terminate_async(host->dma_chan);
+		} else if (data->flags & MMC_DATA_READ) {
 			sg_copy_from_buffer(data->sg, data->sg_len,
 					    host->bounce,
 					    (size_t)data->blksz * data->blocks);
+		}
+		host->pio_active = false;
 	}
 
 	mmc_request_done(host->mmc, mrq);
@@ -324,6 +498,11 @@ static void ctr_sdhc_respend_irq(struct ctr_sdhc *host, u32 irqstat)
 		}
 	}
 
+	host->app_cmd_pending = cmd->opcode == MMC_APP_CMD &&
+				!!(cmd->resp[0] & R1_APP_CMD);
+	if (cmd->opcode == MMC_APP_CMD && host->fifo_addr == 0x10300000)
+		dev_warn(host->dev, "CMD55 response=%08x APP_CMD=%u\n",
+			 cmd->resp[0], host->app_cmd_pending);
 	dev_dbg(host->dev, "command IRQ complete %d %d %x\n", cmd->opcode,
 		cmd->error, cmd->flags);
 
@@ -348,10 +527,70 @@ static int ctr_sdhc_card_hotplug_irq(struct ctr_sdhc *host, u32 irqstat)
 	return 1;
 }
 
+static void ctr_sdhc_pio_transfer_irq(struct ctr_sdhc *host,
+				     u32 irqstat)
+{
+	struct mmc_data *data;
+	size_t remaining, chunk;
+	u8 *buffer;
+	bool read;
+
+	if (!host->pio_active || !host->mrq || !host->mrq->data)
+		return;
+
+	data = host->mrq->data;
+	read = !!(data->flags & MMC_DATA_READ);
+
+	if (read) {
+		if (!(irqstat & SDHC_STAT_RX_READY))
+			return;
+	} else {
+		if (!(irqstat & SDHC_STAT_TX_REQUEST))
+			return;
+	}
+
+	if (host->pio_bytes >= host->pio_len)
+		return;
+
+	remaining = host->pio_len - host->pio_bytes;
+	chunk = min_t(size_t, data->blksz, remaining);
+	buffer = (u8 *)host->bounce + host->pio_bytes;
+
+	if (read)
+		ioread16_rep(host->regs + SDHC_DATA16_FIFO_PORT,
+			     buffer, chunk / 2);
+	else
+		iowrite16_rep(host->regs + SDHC_DATA16_FIFO_PORT,
+			      buffer, chunk / 2);
+
+	host->pio_bytes += chunk;
+
+	dev_dbg(host->dev, "SDHC PIO: %s %zu/%zu bytes\n",
+		 read ? "RX" : "TX", host->pio_bytes, host->pio_len);
+
+	if (host->pio_bytes == host->pio_len) {
+		data->bytes_xfered = host->pio_len;
+		data->error = 0;
+		dev_dbg(host->dev,
+			 "SDHC PIO FINAL: irq=%08X raw=%08X B16=%04X/%04X B32=%04X/%04X STOP=%04X\n",
+			 irqstat, ctr_sdhc_irqstat_get(host),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA16_BLK_LEN),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA16_BLK_CNT),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_LEN),
+			 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_CNT),
+			 ctr_sdhc_reg16_get(host, SDHC_STOP_INTERNAL));
+		atomic_or(SDHC_DMAC_DONE, &host->stat);
+	}
+}
+
 static void ctr_sdhc_dataend_irq(struct ctr_sdhc *host, u32 irqstat)
 {
 	if (irqstat & SDHC_STAT_DATA_END) {
 		// mark the SD data xfer as done
+		if (host->fifo_addr == 0x10300000)
+			dev_dbg(host->dev,
+				 "SDHC DATA_END RECEIVED: irq=%08X pio=%zu/%zu\n",
+				 irqstat, host->pio_bytes, host->pio_len);
 		atomic_or(SDHC_SD_DONE, &host->stat);
 	}
 }
@@ -367,6 +606,7 @@ static irqreturn_t ctr_sdhc_irq_primary(int irq, void *data)
 {
 	struct ctr_sdhc *host = data;
 
+	host->hardirq_irqstat = ctr_sdhc_irqstat_get(host);
 	host->hardirq_resp[0] = ctr_sdhc_reg32_get(host, SDHC_CMD_RESPONSE);
 	host->hardirq_resp[1] = ctr_sdhc_reg32_get(host, SDHC_CMD_RESPONSE + 4);
 	host->hardirq_resp[2] = ctr_sdhc_reg32_get(host, SDHC_CMD_RESPONSE + 8);
@@ -375,13 +615,90 @@ static irqreturn_t ctr_sdhc_irq_primary(int irq, void *data)
 	return IRQ_WAKE_THREAD;
 }
 
+
+static atomic_t ctr_sdhc_failure_summary_printed = ATOMIC_INIT(0);
+static atomic_t ctr_sdhc_cd_report_count = ATOMIC_INIT(0);
+static atomic_t ctr_sdhc_cmd8_timeout_printed = ATOMIC_INIT(0);
+
+static void ctr_sdhc_report_failure(struct ctr_sdhc *host,
+				    u32 irqstat, int error)
+{
+	struct mmc_command *cmd = host->mrq ? host->mrq->cmd : NULL;
+
+	if (host->fifo_addr != 0x10300000 || !cmd)
+		return;
+
+	if (error == -ETIMEDOUT) {
+		if (cmd->opcode == SD_IO_RW_DIRECT) {
+			dev_warn(host->dev,
+				"SDHC-EXPECTED-PROBE-TIMEOUT CMD52 ARG=%08x\n",
+				cmd->arg);
+			return;
+		}
+		if (cmd->opcode == 8 && !host->mrq->data) {
+			if (!atomic_cmpxchg(&ctr_sdhc_cmd8_timeout_printed, 0, 1))
+				dev_warn(host->dev,
+					"SDHC-CMD8-TIMEOUT ARG=%08x; continuing probe\n",
+					cmd->arg);
+			return;
+		}
+		if (cmd->opcode == SD_IO_SEND_OP_COND ||
+		    cmd->opcode == MMC_SEND_OP_COND)
+			return;
+	}
+
+	if (atomic_cmpxchg(&ctr_sdhc_failure_summary_printed, 0, 1))
+		return;
+
+	dev_err(host->dev, "SDHC FAILURE SUMMARY\n");
+	dev_err(host->dev, "CMD=%u ARG=%08x ERROR=%d\n",
+		cmd->opcode, cmd->arg, error);
+	dev_err(host->dev, "IRQ=%08x HW=%08x\n",
+		irqstat, ctr_sdhc_reg32_get(host, SDHC_ERROR_STATUS));
+	dev_err(host->dev, "CMDREG=%04x PORT=%u CLK=%04x\n",
+		ctr_sdhc_reg16_get(host, SDHC_CMD),
+		ctr_sdhc_reg16_get(host, SDHC_CARD_PORTSEL),
+		ctr_sdhc_reg16_get(host, SDHC_CARD_CLKCTL));
+	dev_err(host->dev, "OPT=%04x STOP=%04x FLAGS=%08x\n",
+		ctr_sdhc_reg16_get(host, SDHC_CARD_OPTION),
+		ctr_sdhc_reg16_get(host, SDHC_STOP_INTERNAL), cmd->flags);
+	dev_err(host->dev, "RESP0=%08x RESP1=%08x\n",
+		host->hardirq_resp[0], host->hardirq_resp[1]);
+	dev_err(host->dev, "RESP2=%08x RESP3=%08x\n",
+		host->hardirq_resp[2], host->hardirq_resp[3]);
+}
+
 static irqreturn_t ctr_sdhc_irq_thread(int irq, void *data)
 {
 	struct ctr_sdhc *host = data;
 	u32 irqstat;
 	int loops = 0;
+	int max_loops = 64;
 
 	mutex_lock(&host->lock);
+
+	if (host->fifo_addr == 0x10322000 &&
+	    host->mrq && host->mrq->cmd &&
+	    host->mrq->cmd->opcode == SD_IO_RW_EXTENDED) {
+		static atomic_t cmd53_irq_count = ATOMIC_INIT(0);
+		int n = atomic_inc_return(&cmd53_irq_count);
+
+		if (n <= 8)
+			dev_dbg(host->dev,
+				 "SDIO CMD53 IRQ #%d: HARD=%08X CURRENT=%08X RESP=%08X/%08X ERR=%08X CMD=%04X FIFO32=%04X DATA_CTL=%04X\n",
+				 n, host->hardirq_irqstat,
+				 ctr_sdhc_irqstat_get(host),
+				 host->hardirq_resp[0], host->hardirq_resp[1],
+				 ctr_sdhc_reg32_get(host, SDHC_ERROR_STATUS),
+				 ctr_sdhc_reg16_get(host, SDHC_CMD),
+				 ctr_sdhc_reg16_get(host, SDHC_DATA32_CTL),
+				 ctr_sdhc_reg16_get(host, SDHC_DATA_CTL));
+	}
+
+	if (host->pio_active && host->mrq && host->mrq->data &&
+	    host->mrq->data->blksz)
+		max_loops = (host->pio_len + host->mrq->data->blksz - 1) /
+			    host->mrq->data->blksz + 8;
 
 	/*
 	 * Drain the controller status in a loop. The IRQ line is level-style
@@ -391,15 +708,36 @@ static irqreturn_t ctr_sdhc_irq_thread(int irq, void *data)
 	 * hanging the request. Looping until the status reads clear catches
 	 * bits that appear while we are still processing.
 	 */
-	while ((irqstat = (ctr_sdhc_irqstat_get(host) & SDHC_IRQMASK)) != 0) {
+	while ((irqstat = (ctr_sdhc_irqstat_get(host) & (SDHC_IRQMASK | SDHC_STAT_RX_READY | SDHC_STAT_TX_REQUEST))) != 0) {
 		int error = 0;
 
 		dev_dbg(host->dev, "IRQ status: %x\n", irqstat);
+
+		if (host->fifo_addr == 0x10322000) {
+			static atomic_t wifi_irq_report_count = ATOMIC_INIT(0);
+			int n = atomic_inc_return(&wifi_irq_report_count);
+
+			if (n <= 8)
+				dev_dbg(host->dev,
+					 "SDIO DATA32 SNAPSHOT #%d: IRQ=%08X RAW=%08X CMD=%04X DATA_CTL=%04X DATA32_IRQ=%04X B32_LEN=%04X B32_CNT=%04X ERR=%08X STOP=%04X CLK=%04X\n",
+					 n, irqstat, ctr_sdhc_irqstat_get(host),
+					 ctr_sdhc_reg16_get(host, SDHC_CMD),
+					 ctr_sdhc_reg16_get(host, SDHC_DATA_CTL),
+					 ctr_sdhc_reg16_get(host, SDHC_DATA32_CTL),
+					 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_LEN),
+					 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_CNT),
+					 ctr_sdhc_reg32_get(host, SDHC_ERROR_STATUS),
+					 ctr_sdhc_reg16_get(host, SDHC_STOP_INTERNAL),
+					 ctr_sdhc_reg16_get(host, SDHC_CARD_CLKCTL));
+		}
+
 		ctr_sdhc_irqstat_ack(host, irqstat);
 
-		if (++loops > 64) {
-			dev_err(host->dev, "stuck IRQ (status %08X), bailing\n",
-				irqstat);
+		if (++loops > max_loops) {
+			dev_err(host->dev,
+				"stuck IRQ (status %08X), bailing after %d passes (limit %d, PIO=%zu/%zu)\n",
+				irqstat, loops, max_loops,
+				host->pio_bytes, host->pio_len);
 			break;
 		}
 
@@ -418,8 +756,7 @@ static irqreturn_t ctr_sdhc_irq_thread(int irq, void *data)
 		} else if (irqstat & SDHC_ERR_CRC_FAIL) {
 			error = -EILSEQ;
 		} else if (irqstat & SDHC_ERRMASK) {
-			dev_err(host->dev, "buffer error: %08X\n",
-				irqstat & SDHC_ERRMASK);
+
 			error = -EIO;
 		}
 
@@ -429,10 +766,12 @@ static irqreturn_t ctr_sdhc_irq_thread(int irq, void *data)
 			 * the request pending until the MMC core's software
 			 * timeout fires (check_done records the error).
 			 */
+			ctr_sdhc_report_failure(host, irqstat, error);
 			ctr_sdhc_check_done(host, error);
 			continue;
 		}
 
+		ctr_sdhc_pio_transfer_irq(host, irqstat);
 		ctr_sdhc_respend_irq(host, irqstat);
 		ctr_sdhc_dataend_irq(host, irqstat);
 		ctr_sdhc_check_done(host, 0);
@@ -467,8 +806,12 @@ static int ctr_sdhc_get_cd(struct mmc_host *mmc)
 	int present = !!(stat &
 		(SDHC_STAT_CARDPRESENT | SDHC_STAT_CARDPRESENT_A));
 
-	dev_dbg(host->dev, "get_cd: IRQ_STAT=%08X present=%d\n",
-		stat, present);
+	if (atomic_inc_return(&ctr_sdhc_cd_report_count) <= 4)
+		dev_dbg(host->dev,
+			"SDHC get_cd: IRQ_STAT=%08X present=%d PORTSEL=%04X CLKCTL=%04X\n",
+			stat, present,
+			ctr_sdhc_reg16_get(host, SDHC_CARD_PORTSEL),
+			ctr_sdhc_reg16_get(host, SDHC_CARD_CLKCTL));
 	return present;
 }
 
@@ -494,6 +837,8 @@ static void ctr_sdhc_dma_callback(void *async_param)
 	if (!data)
 		return;
 
+	dev_dbg(host->dev, "SDHC DMA callback fired: cookie=%d bytes=%u\n",
+		 host->dma_cookie, data->bytes_xfered);
 	atomic_or(SDHC_DMAC_DONE, &host->stat);
 	ctr_sdhc_check_done(host, 0);
 }
@@ -504,6 +849,7 @@ static int ctr_sdhc_start_data(struct ctr_sdhc *host, struct mmc_data *data)
 {
 	struct dma_slave_config dmacfg = {};
 	struct dma_chan *dma = host->dma_chan;
+	int config_err;
 	size_t len = (size_t)data->blksz * data->blocks;
 
 	/*
@@ -518,6 +864,46 @@ static int ctr_sdhc_start_data(struct ctr_sdhc *host, struct mmc_data *data)
 		return -EINVAL;
 	}
 
+	host->pio_active = false;
+
+	if (host->fifo_addr == 0x10322000 &&
+	    atomic_cmpxchg(&ctr_sdhc_cdmactl_reported, 0, 1) == 0)
+		ctr_sdhc_enable_cdmactl(host->dev);
+
+	if (host->fifo_addr == 0x10300000) {
+		size_t copied;
+
+		if ((len & 1) || (data->blksz & 1))
+			return -EINVAL;
+
+		if (data->flags & MMC_DATA_WRITE) {
+			copied = sg_copy_to_buffer(data->sg, data->sg_len,
+						   host->bounce, len);
+			if (copied != len)
+				return -EIO;
+		}
+
+		ctr_sdhc_reg16_set(host, SDHC_DATA_CTL, 0);
+		ctr_sdhc_reg16_set(host, SDHC_DATA32_CTL, 0);
+		ctr_sdhc_reg16_set(host, SDHC_DATA16_BLK_LEN, data->blksz);
+		ctr_sdhc_reg16_set(host, SDHC_DATA16_BLK_CNT, data->blocks);
+
+		host->pio_len = len;
+		host->pio_bytes = 0;
+		host->pio_active = true;
+		data->bytes_xfered = 0;
+		data->error = 0;
+
+		dev_dbg(host->dev,
+			 "SDHC PIO start: cmd=%u arg=%08x retries=%u %s len=%zu blksz=%u blocks=%u\n",
+			 host->mrq && host->mrq->cmd ? host->mrq->cmd->opcode : 0xff,
+			 host->mrq && host->mrq->cmd ? host->mrq->cmd->arg : 0,
+			 host->mrq && host->mrq->cmd ? host->mrq->cmd->retries : 0,
+			 (data->flags & MMC_DATA_READ) ? "read" : "write",
+			 len, data->blksz, data->blocks);
+		return 0;
+	}
+
 	if (data->flags & MMC_DATA_WRITE) {
 		sg_copy_to_buffer(data->sg, data->sg_len, host->bounce, len);
 		dmacfg.direction = DMA_MEM_TO_DEV;
@@ -527,11 +913,19 @@ static int ctr_sdhc_start_data(struct ctr_sdhc *host, struct mmc_data *data)
 
 	dmacfg.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
 	dmacfg.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
-	dmacfg.src_maxburst = 256 / 4;
-	dmacfg.dst_maxburst = 256 / 4;
+	dmacfg.src_maxburst = 1;
+	dmacfg.dst_maxburst = 1;
 	dmacfg.src_addr = host->fifo_addr;
 	dmacfg.dst_addr = host->fifo_addr;
-	dmaengine_slave_config(dma, &dmacfg);
+	config_err = dmaengine_slave_config(dma, &dmacfg);
+	if (config_err) {
+		dev_err(host->dev, "DMA slave configuration failed: %d\n", config_err);
+		return config_err;
+	}
+	dev_dbg(host->dev,
+		 "SDHC DMA config: ret=%d dir=%d len=%zu blksz=%u blocks=%u burst=%u/%u\n",
+		 config_err, dmacfg.direction, len, data->blksz, data->blocks,
+		 dmacfg.src_maxburst, dmacfg.dst_maxburst);
 
 	host->txdesc = dmaengine_prep_slave_single(dma, host->bounce_dma, len,
 						   dmacfg.direction,
@@ -547,7 +941,32 @@ static int ctr_sdhc_start_data(struct ctr_sdhc *host, struct mmc_data *data)
 
 	ctr_sdhc_set_blk_len_cnt(host, data->blksz, data->blocks);
 
+	if (host->fifo_addr == 0x10322000) {
+		static atomic_t fifo_report_count = ATOMIC_INIT(0);
+		u16 fifo_ctl = SDHC_DATA32_CTL_WORD_FIFO_EN |
+			       SDHC_DATA32_CTL_WORD_FIFO_CLR;
+		int n;
+
+		ctr_sdhc_reg16_set(host, SDHC_DATA32_CTL, fifo_ctl);
+		n = atomic_inc_return(&fifo_report_count);
+		if (n <= 4)
+			dev_dbg(host->dev,
+				 "SDIO FIFO rearm #%d: DMA_EXT=%04X FIFO32=%04X B32=%04X/%04X\n",
+				 n, ctr_sdhc_reg16_get(host, SDHC_DATA_CTL),
+				 ctr_sdhc_reg16_get(host, SDHC_DATA32_CTL),
+				 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_LEN),
+				 ctr_sdhc_reg16_get(host, SDHC_DATA32_BLK_CNT));
+	}
+
 	host->dma_cookie = dmaengine_submit(host->txdesc);
+	config_err = dma_submit_error(host->dma_cookie);
+	if (config_err) {
+		dev_err(host->dev, "DMA descriptor submission failed: %d\n", config_err);
+		return config_err;
+	}
+	dev_dbg(host->dev,
+		 "SDHC DMA submit: cookie=%d error=%d len=%zu\n",
+		 host->dma_cookie, dma_submit_error(host->dma_cookie), len);
 	dma_async_issue_pending(dma);
 	return 0;
 }
@@ -615,17 +1034,23 @@ static int ctr_sdhc_start_request(struct ctr_sdhc *host,
 		break;
 	}
 
-	/* handle SDIO and APP_CMD cmd bits */
+	/* handle SDIO command bits */
 	switch(cmd_op) {
 	case SD_IO_RW_DIRECT:
 	case SD_IO_RW_EXTENDED:
 		cmd_reg |= SDHC_CMD_SECURE;
 		break;
-	case MMC_APP_CMD:
-		cmd_reg |= SDHC_CMDTYPE_APP;
-		break;
+
 	default:
 		break;
+	}
+
+	if (cmd_op != MMC_APP_CMD && host->app_cmd_pending) {
+		cmd_reg |= SDHC_CMDTYPE_APP;
+		host->app_cmd_pending = false;
+		if (host->fifo_addr == 0x10300000)
+			dev_warn(host->dev, "CMD55 accepted; sending ACMD%u\n",
+				 cmd_op);
 	}
 
 	/* start the data transfer if needed */
@@ -807,11 +1232,9 @@ static int ctr_sdhc_probe(struct platform_device *pdev)
 
 	/* uncached DMA staging buffer (see struct ctr_sdhc / ctr_sdhc_start_data) */
 	host->bounce_size = CTR_SDHC_BOUNCE_SIZE;
-	host->bounce = dmam_alloc_coherent(dev, host->bounce_size,
-					   &host->bounce_dma, GFP_KERNEL);
-	if (!host->bounce) {
-		dev_err(dev, "failed to allocate DMA bounce buffer\n");
-		err = -ENOMEM;
+	err = ctr_sdhc_alloc_dma_buf(dev, host);
+	if (err) {
+		dev_err(dev, "failed to allocate PL330 DMA bounce buffer: %d\n", err);
 		goto free_dmachan;
 	}
 
@@ -864,6 +1287,10 @@ static int ctr_sdhc_probe(struct platform_device *pdev)
 		goto free_mmc;
 
 	mmc_add_host(mmc);
+	dev_info(dev, "SDHC host registered: fifo=%08X f_min=%u f_max=%u OCR=%08X\n",
+		host->fifo_addr, mmc->f_min, mmc->f_max, mmc->ocr_avail);
+
+
 	pm_suspend_ignore_children(&pdev->dev, 1);
 	return 0;
 

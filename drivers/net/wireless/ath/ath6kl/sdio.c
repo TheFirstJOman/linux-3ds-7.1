@@ -29,6 +29,8 @@
 #include "debug.h"
 #include "cfg80211.h"
 #include "trace.h"
+#include <linux/atomic.h>
+#include <linux/delay.h>
 
 struct ath6kl_sdio {
 	struct sdio_func *func;
@@ -1090,6 +1092,8 @@ static int ath6kl_sdio_bmi_credits(struct ath6kl *ar)
 		 * Ignore anything in the upper 3 bytes
 		 */
 		ar->bmi.cmd_credits &= 0xFF;
+		if (!ar->bmi.cmd_credits)
+			usleep_range(1000, 2000);
 	}
 
 	if (!ar->bmi.cmd_credits) {
@@ -1104,27 +1108,38 @@ static int ath6kl_bmi_get_rx_lkahd(struct ath6kl *ar)
 {
 	unsigned long timeout;
 	u32 rx_word = 0;
+	u32 rx_raw = 0;
+	unsigned int polls = 0;
 	int ret = 0;
 
 	timeout = jiffies + msecs_to_jiffies(BMI_COMMUNICATION_TIMEOUT);
-	while ((time_before(jiffies, timeout)) && !rx_word) {
+	while (time_before(jiffies, timeout) && !rx_word) {
+		rx_raw = 0;
 		ret = ath6kl_sdio_read_write_sync(ar,
 					RX_LOOKAHEAD_VALID_ADDRESS,
-					(u8 *)&rx_word, sizeof(rx_word),
+					(u8 *)&rx_raw, sizeof(rx_raw),
 					HIF_RD_SYNC_BYTE_INC);
 		if (ret) {
-			ath6kl_err("unable to read RX_LOOKAHEAD_VALID\n");
+			ath6kl_err("unable to read RX_LOOKAHEAD_VALID: %d\n",
+				   ret);
 			return ret;
 		}
 
-		 /* all we really want is one bit */
-		rx_word &= (1 << ENDPOINT1);
+		polls++;
+		rx_word = rx_raw & BIT(ENDPOINT1);
+		if (!rx_word)
+			usleep_range(1000, 2000);
 	}
 
 	if (!rx_word) {
-		ath6kl_err("bmi_recv_buf FIFO empty\n");
+		ath6kl_err("BMI RX lookahead timeout: polls=%u raw=%08x endpoint=%u mask=%08x\n",
+			   polls, rx_raw, ENDPOINT1, (u32)BIT(ENDPOINT1));
 		return -EINVAL;
 	}
+
+	ath6kl_dbg(ATH6KL_DBG_SDIO,
+		   "BMI RX lookahead: polls=%u raw=%08x endpoint=%u\n",
+		   polls, rx_raw, ENDPOINT1);
 
 	return ret;
 }
@@ -1193,13 +1208,9 @@ static int ath6kl_sdio_bmi_read(struct ath6kl *ar, u8 *buf, u32 len)
 	 * For most uses, a small timeout should be sufficient and we will
 	 * usually see a response quickly; but there may be some unusual
 	 * (debug) cases of BMI_EXECUTE where we want an larger timeout.
-	 * For now, we use an unbounded busy loop while waiting for
-	 * BMI_EXECUTE.
-	 *
-	 * If BMI_EXECUTE ever needs to support longer-latency execution,
-	 * especially in production, this code needs to be enhanced to sleep
-	 * and yield.  Also note that BMI_COMMUNICATION_TIMEOUT is currently
-	 * a function of Host processor speed.
+	 * BMI_EXECUTE responses use the same bounded, sleepable lookahead
+	 * polling as other BMI reads. The timeout provides a finite failure
+	 * path while yielding the CPU between SDIO register reads.
 	 */
 	if (len >= 4) { /* NB: Currently, always true */
 		ret = ath6kl_bmi_get_rx_lkahd(ar);

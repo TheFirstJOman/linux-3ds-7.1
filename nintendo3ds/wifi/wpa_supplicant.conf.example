@@ -1,0 +1,11 @@
+ctrl_interface=/var/run/wpa_supplicant
+update_config=0
+country=CA
+
+network={
+    ssid="YOUR_WIFI_SSID"
+    psk="YOUR_WIFI_PASSWORD"
+    key_mgmt=WPA-PSK
+    # Uncomment for a hidden network:
+    # scan_ssid=1
+}

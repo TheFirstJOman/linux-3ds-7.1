@@ -18,6 +18,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/firmware.h>
 #include <linux/moduleparam.h>
 #include <linux/errno.h>
 #include <linux/export.h>
@@ -192,16 +193,13 @@ static const struct ath6kl_hw hw_list[] = {
 		.id				= AR6014_HW_1_0_VERSION,
 		.name				= "ar6014 hw 1.0",
 		/*
-		 * app_load_addr / app_start_override_addr are the real AR6014
-		 * values from nocash's wifiboot BMI upload (code -> 0x515000,
-		 * execute -> 0x915000). The remaining addresses are cloned from
-		 * AR6003 hw2.0 as a starting point and are not yet verified for
-		 * this chip - firmware/board files are the first thing missing,
-		 * so refine these once the loader gets past file loading.
+		 * The NWM stub is loaded at 0x527000 and executed through
+		 * the 0x927000 mirror entry, passing 0x527000 as the BMI parameter.
+		 * Other AR6014 profile values remain provisional.
 		 */
 		.dataset_patch_addr		= 0x57e884,
-		.app_load_addr			= 0x515000,
-		.app_start_override_addr	= 0x915000,
+		.app_load_addr			= 0x527000,
+		.app_start_override_addr	= 0x927000,
 		.board_ext_data_addr		= 0x57e500,
 		.reserved_ram_size		= 6912,
 		.refclk_hz			= 26000000,
@@ -1512,10 +1510,54 @@ static int ath6kl_upload_testscript(struct ath6kl *ar)
 #define AR6014_UPLOAD_WRITE	0	/* plain BMI write */
 #define AR6014_UPLOAD_LZ	1	/* LZ-compressed BMI fast download */
 #define AR6014_UPLOAD_EXEC	2	/* BMI execute (no data) */
+#define AR6014_EXEC_MIRROR_OFFSET	0x00400000
+#define AR6014_DATASET_FIRMWARE "database.bin"
+#define AR6014_DATASET_ADDR 0x0053fe18
+#define AR6014_DATASET_SIZE 488
+#define AR6014_HI_DSET_LIST_HEAD_OFFSET 0x18
 
 static inline u32 ar6014_le32(const u8 *p)
 {
 	return p[0] | (p[1] << 8) | (p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static int ath6kl_upload_ar6014_dataset(struct ath6kl *ar, u32 hi)
+{
+	const struct firmware *dataset;
+	__le32 address = cpu_to_le32(AR6014_DATASET_ADDR);
+	int ret;
+
+	ret = request_firmware(&dataset, AR6014_DATASET_FIRMWARE, ar->dev);
+	if (ret) {
+		ath6kl_err("AR6014: failed to load dataset firmware: %d\n", ret);
+		return ret;
+	}
+
+	if (dataset->size != AR6014_DATASET_SIZE) {
+		ath6kl_err("AR6014: dataset size mismatch: expected %u, got %zu\n",
+			   AR6014_DATASET_SIZE, dataset->size);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = ath6kl_bmi_write(ar, AR6014_DATASET_ADDR,
+			       (u8 *)dataset->data, dataset->size);
+	if (!ret)
+		ret = ath6kl_bmi_write(ar,
+				       hi + AR6014_HI_DSET_LIST_HEAD_OFFSET,
+				       (u8 *)&address, sizeof(address));
+
+	if (ret)
+		ath6kl_err("AR6014: dataset upload or host-interest update failed: %d\n",
+			   ret);
+	else
+		ath6kl_dbg(ATH6KL_DBG_BOOT,
+			   "ar6014: dataset uploaded to 0x%08x (%zu B)\n",
+			   AR6014_DATASET_ADDR, dataset->size);
+
+out:
+	release_firmware(dataset);
+	return ret;
 }
 
 /*
@@ -1611,6 +1653,12 @@ static int ath6kl_upload_ar6014_firmware(struct ath6kl *ar)
 		case AR6014_UPLOAD_EXEC:
 			ath6kl_dbg(ATH6KL_DBG_BOOT,
 				   "ar6014: execute 0x%08x\n", addr);
+			if (addr < AR6014_EXEC_MIRROR_OFFSET) {
+				ath6kl_err("AR6014: invalid execute mirror address 0x%08x\n",
+					   addr);
+				return -EINVAL;
+			}
+			param = addr - AR6014_EXEC_MIRROR_OFFSET;
 			ret = ath6kl_bmi_execute(ar, addr, &param);
 			break;
 		default:
@@ -1625,14 +1673,12 @@ static int ath6kl_upload_ar6014_firmware(struct ath6kl *ar)
 		}
 	}
 
-	/*
-	 * Finish sequence (nocash sdio_bmi_finish): restore the sleep/scratch
-	 * registers and program the mailbox parameters in the host-interest
-	 * area, then the caller's ath6kl_bmi_done() launches the firmware.
-	 */
-	ret = ath6kl_bmi_reg_write(ar, 0x0040c4, old_sleep & ~0x1);
-	if (!ret)
-		ret = ath6kl_bmi_reg_write(ar, 0x0180c0, old_scratch);
+	ret = ath6kl_upload_ar6014_dataset(ar, hi);
+	if (ret) {
+		ath6kl_err("AR6014: dataset handoff failed: %d\n", ret);
+		return ret;
+	}
+
 	if (!ret) {
 		v = cpu_to_le32(0x80); /* hi_mbox_io_block_sz */
 		ret = ath6kl_bmi_write(ar, hi + 0x6c, (u8 *)&v, sizeof(v));
