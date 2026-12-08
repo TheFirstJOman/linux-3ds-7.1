@@ -14,6 +14,12 @@
 #include <ctype.h>
 #include <limits.h>
 
+#ifdef __APPLE__
+#ifndef O_LARGEFILE
+#define O_LARGEFILE 0
+#endif
+#endif
+
 /*
  * Original work by Jeff Garzik
  *
@@ -457,7 +463,11 @@ static int cpio_mkfile(const char *name, const char *location,
 			goto error;
 
 		if (size) {
+#ifdef __APPLE__
+			this_read = -1;
+#else
 			this_read = copy_file_range(file, NULL, outfd, NULL, size, 0);
+#endif
 			if (this_read > 0) {
 				if (this_read > size)
 					goto error;

@@ -167,15 +167,20 @@ struct ctr_sdhc {
 
 	/* transfer being handled */
 	struct mmc_request *mrq;
+	bool app_cmd_pending;
 
 	atomic_t stat;
 
 	/* response snapshot taken in hard-IRQ context (the response registers
 	 * are only valid briefly after the response arrives) */
 	u32 hardirq_resp[4];
+	u32 hardirq_irqstat;
 
 	u32 fifo_addr;
 	dma_cookie_t dma_cookie;
+	bool pio_active;
+	size_t pio_len;
+	size_t pio_bytes;
 	struct dma_chan *dma_chan;
 	struct dma_async_tx_descriptor *txdesc;
 

@@ -17,3 +17,11 @@ config ARCH_CTR
 	  Support for the Nintendo 3DS game console.
 	  Runs on all (old3DS, new3DS, old2DS and new2DS)
 	  & XL models.
+
+config FB_NINTENDO3DS_BOTTOM
+	bool "Nintendo 3DS bottom LCD framebuffer"
+	depends on ARCH_CTR && FB_CORE
+	select FB_SYSMEM_HELPERS_DEFERRED
+	default y
+	help
+	  Provide a userspace framebuffer for the Nintendo 3DS bottom LCD.

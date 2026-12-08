@@ -24,6 +24,8 @@
 #include <linux/of_dma.h>
 #include <linux/err.h>
 #include <linux/pm_runtime.h>
+#include <linux/jiffies.h>
+#include <linux/workqueue.h>
 #include <linux/bug.h>
 #include <linux/reset.h>
 
@@ -460,6 +462,8 @@ struct dma_pl330_chan {
 
 	/* for runtime pm tracking */
 	bool active;
+	struct delayed_work sdio_diag_work;
+	bool sdio_diag_done;
 };
 
 struct pl330_dmac {
@@ -2065,6 +2069,107 @@ static inline void fill_queue(struct dma_pl330_chan *pch)
 	}
 }
 
+
+static const char *pl330_diag_state_name(u32 state)
+{
+    switch (state) {
+    case PL330_STATE_STOPPED: return "STOPPED";
+    case PL330_STATE_EXECUTING: return "EXECUTING";
+    case PL330_STATE_CACHEMISS: return "CACHEMISS";
+    case PL330_STATE_UPDTPC: return "UPDTPC";
+    case PL330_STATE_WFE: return "WFE";
+    case PL330_STATE_FAULTING: return "FAULTING";
+    case PL330_STATE_ATBARRIER: return "ATBARRIER";
+    case PL330_STATE_QUEUEBUSY: return "QUEUEBUSY";
+    case PL330_STATE_WFP: return "WFP";
+    case PL330_STATE_KILLING: return "KILLING";
+    case PL330_STATE_COMPLETING: return "COMPLETING";
+    case PL330_STATE_FAULT_COMPLETING: return "FAULT_COMPLETING";
+    default: return "INVALID";
+    }
+}
+
+static void pl330_sdio_diag_work(struct work_struct *work)
+{
+    struct dma_pl330_chan *pch =
+        container_of(to_delayed_work(work), struct dma_pl330_chan,
+                     sdio_diag_work);
+    struct pl330_dmac *pl330 = pch->dmac;
+    struct pl330_thread *thrd;
+    struct dma_pl330_desc *desc;
+    unsigned long flags;
+    void __iomem *regs = pl330->base;
+    int ret;
+    int state, thread_id, event, active, peripheral;
+    int desc_peri = -1, direction = -1, cookie = -1;
+    int burst_sz, burst_len;
+    size_t bytes = 0;
+    u32 raw_cs, cpc, ftc, fsc, es, intstatus, inten;
+    phys_addr_t fifo_addr;
+    dma_addr_t fifo_dma, src_addr = 0, dst_addr = 0;
+
+    ret = pm_runtime_get_sync(pl330->ddma.dev);
+    if (ret < 0) {
+        pm_runtime_put_noidle(pl330->ddma.dev);
+        dev_err(pl330->ddma.dev, "SDIO DMA snapshot: runtime resume failed: %d\n", ret);
+        return;
+    }
+
+    spin_lock_irqsave(&pch->lock, flags);
+    thrd = pch->thread;
+    if (!thrd) {
+        spin_unlock_irqrestore(&pch->lock, flags);
+        pm_runtime_mark_last_busy(pl330->ddma.dev);
+        pm_runtime_put_autosuspend(pl330->ddma.dev);
+        return;
+    }
+
+    spin_lock(&pl330->lock);
+
+    peripheral = pch->chan.chan_id;
+    thread_id = thrd->id;
+    event = thrd->ev;
+    active = thrd->req_running;
+    state = _state(thrd);
+    raw_cs = readl(regs + CS(thread_id));
+    cpc = readl(regs + CPC(thread_id));
+    ftc = readl(regs + FTC(thread_id));
+    fsc = readl(regs + FSC);
+    es = readl(regs + ES);
+    intstatus = readl(regs + INTSTATUS);
+    inten = readl(regs + INTEN);
+    fifo_addr = pch->fifo_addr;
+    fifo_dma = pch->fifo_dma;
+    burst_sz = pch->burst_sz;
+    burst_len = pch->burst_len;
+
+    if (active >= 0 && active < ARRAY_SIZE(thrd->req)) {
+        desc = thrd->req[active].desc;
+        if (desc) {
+            desc_peri = desc->peri;
+            direction = desc->rqtype;
+            bytes = desc->bytes_requested;
+            cookie = desc->txd.cookie;
+            src_addr = desc->px.src_addr;
+            dst_addr = desc->px.dst_addr;
+        }
+    }
+
+    spin_unlock(&pl330->lock);
+    spin_unlock_irqrestore(&pch->lock, flags);
+
+    pm_runtime_mark_last_busy(pl330->ddma.dev);
+    pm_runtime_put_autosuspend(pl330->ddma.dev);
+
+    dev_info(pl330->ddma.dev,
+        "PL330 SDIO SNAPSHOT: peripheral=%d thread=%d event=%d state=%s raw_cs=%08x CPC=%08x FTC=%08x FSC=%08x ES=%08x INTSTATUS=%08x INTEN=%08x running=%d desc_peri=%d direction=%d bytes=%zu cookie=%d FIFO=%pa mapped=%pad src=%pad dst=%pad burst=%d/%d\n",
+        peripheral, thread_id, event, pl330_diag_state_name(state),
+        raw_cs, cpc, ftc, fsc, es, intstatus, inten, active,
+        desc_peri, direction, bytes, cookie,
+        &fifo_addr, &fifo_dma, &src_addr, &dst_addr,
+        burst_sz, burst_len);
+}
+
 static void pl330_tasklet(struct tasklet_struct *t)
 {
 	struct dma_pl330_chan *pch = from_tasklet(pch, t, task);
@@ -2096,6 +2201,12 @@ static void pl330_tasklet(struct tasklet_struct *t)
 		spin_lock(&pch->thread->dmac->lock);
 		pl330_start_thread(pch->thread);
 		spin_unlock(&pch->thread->dmac->lock);
+
+		if (pch->chan.chan_id == 4 && !pch->sdio_diag_done) {
+			pch->sdio_diag_done = true;
+			schedule_delayed_work(&pch->sdio_diag_work,
+					      msecs_to_jiffies(100));
+		}
 	}
 
 	while (!list_empty(&pch->completed_list)) {
@@ -2173,6 +2284,8 @@ static int pl330_alloc_chan_resources(struct dma_chan *chan)
 		return -ENOMEM;
 	}
 
+	pch->sdio_diag_done = false;
+	INIT_DELAYED_WORK(&pch->sdio_diag_work, pl330_sdio_diag_work);
 	tasklet_setup(&pch->task, pl330_tasklet);
 
 	spin_unlock_irqrestore(&pl330->lock, flags);
@@ -2355,6 +2468,7 @@ static void pl330_free_chan_resources(struct dma_chan *chan)
 	unsigned long flags;
 
 	tasklet_kill(&pch->task);
+	cancel_delayed_work_sync(&pch->sdio_diag_work);
 
 	pm_runtime_get_sync(pch->dmac->ddma.dev);
 	spin_lock_irqsave(&pl330->lock, flags);
