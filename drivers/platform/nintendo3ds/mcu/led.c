@@ -7,24 +7,56 @@
  */
 
 #define DRIVER_NAME "3dsmcu-led"
+#define CTR_LED_PATTERN_DATA_SIZE 100U
 #define pr_fmt(fmt) DRIVER_NAME ": " fmt
 
 #include <linux/of.h>
 #include <linux/kernel.h>
+#include <linux/device.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
 #include <linux/property.h>
 #include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
+#include <linux/sysfs.h>
 #include <linux/led-class-multicolor.h>
 
 struct ctr_led {
 	struct regmap *map;
 	unsigned io_addr;
+	struct device *dev;
+	struct bin_attribute pattern_attr;
 
 	struct led_classdev_mc led;
 	struct mc_subled subled[3];
 };
+
+
+static ssize_t ctr_led_pattern_write(struct file *file, struct kobject *kobj,
+				     const struct bin_attribute *attr,
+				     char *buf, loff_t off, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct ctr_led *led = dev_get_drvdata(dev);
+	int ret;
+
+	(void)file;
+	(void)attr;
+	if (!led)
+		return -ENODEV;
+	if (off != 0 || count != CTR_LED_PATTERN_DATA_SIZE)
+		return -EINVAL;
+
+	ret = regmap_bulk_write(led->map, led->io_addr, buf, CTR_LED_PATTERN_DATA_SIZE);
+	return ret ? ret : count;
+}
+
+static void ctr_led_remove_pattern_file(void *data)
+{
+	struct ctr_led *led = data;
+
+	sysfs_remove_bin_file(&led->dev->kobj, &led->pattern_attr);
+}
 
 static void ctr_led_build_data(u8 *data, u8 r, u8 g, u8 b)
 {
@@ -62,6 +94,7 @@ static int ctr_led_probe(struct platform_device *pdev)
 	struct regmap *map;
 	struct ctr_led *led;
 	struct led_classdev_mc *mc_led;
+	int ret;
 
 	dev = &pdev->dev;
 	if (!dev->parent)
@@ -80,6 +113,7 @@ static int ctr_led_probe(struct platform_device *pdev)
 
 	led->map = map;
 	led->io_addr = io_addr;
+	led->dev = dev;
 	dev_set_drvdata(dev, led);
 
 	mc_led = &led->led;
@@ -98,7 +132,27 @@ static int ctr_led_probe(struct platform_device *pdev)
 	mc_led->subled_info[1].color_index = LED_COLOR_ID_GREEN;
 	mc_led->subled_info[2].color_index = LED_COLOR_ID_BLUE;
 
-	return devm_led_classdev_multicolor_register(dev, mc_led);
+	ret = devm_led_classdev_multicolor_register(dev, mc_led);
+	if (ret)
+		return ret;
+
+	led->pattern_attr.attr.name = "pattern_data";
+	led->pattern_attr.attr.mode = 0200;
+	led->pattern_attr.size = CTR_LED_PATTERN_DATA_SIZE;
+	led->pattern_attr.write = ctr_led_pattern_write;
+	sysfs_bin_attr_init(&led->pattern_attr);
+
+	ret = sysfs_create_bin_file(&dev->kobj, &led->pattern_attr);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to create notification pattern interface\n");
+
+	ret = devm_add_action_or_reset(dev, ctr_led_remove_pattern_file, led);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register notification pattern cleanup\n");
+
+	return 0;
 }
 
 static void ctr_led_remove(struct platform_device *pdev)
