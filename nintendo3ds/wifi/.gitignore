@@ -1,2 +1,7 @@
 /wpa_supplicant.conf
 /wpa_supplicant.conf.local
+/wifi_fw.app
+/fw-ar6014.bin
+/wifi-components/
+/__pycache__/
+/tests/__pycache__/
