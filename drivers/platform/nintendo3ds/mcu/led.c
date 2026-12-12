@@ -17,6 +17,9 @@
 #include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
 #include <linux/led-class-multicolor.h>
+#include <linux/fs.h>
+#include <linux/mutex.h>
+#include <linux/sysfs.h>
 
 struct ctr_led {
 	struct regmap *map;
@@ -24,6 +27,7 @@ struct ctr_led {
 
 	struct led_classdev_mc led;
 	struct mc_subled subled[3];
+	struct mutex lock;
 };
 
 static void ctr_led_build_data(u8 *data, u8 r, u8 g, u8 b)
@@ -52,8 +56,38 @@ static int ctr_led_brightness_set_blocking(struct led_classdev *cdev,
 			   led->subled[1].brightness,
 			   led->subled[2].brightness);
 
-	return regmap_bulk_write(led->map, led->io_addr, data, 100);
+	{
+		int ret;
+		mutex_lock(&led->lock);
+		ret = regmap_bulk_write(led->map, led->io_addr, data, 100);
+		mutex_unlock(&led->lock);
+		return ret;
+	}
 }
+
+
+static ssize_t ctr_led_pattern_data_write(struct file *file,
+		struct kobject *kobj, const struct bin_attribute *attr,
+		char *buf, loff_t off, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct ctr_led *led = dev_get_drvdata(dev);
+	int ret;
+
+	if (off != 0 || count != 100)
+		return -EINVAL;
+
+	mutex_lock(&led->lock);
+	ret = regmap_bulk_write(led->map, led->io_addr, buf, count);
+	mutex_unlock(&led->lock);
+	return ret ? ret : count;
+}
+
+static struct bin_attribute bin_attr_pattern_data = {
+	.attr = { .name = "pattern_data", .mode = 0200 },
+	.write = ctr_led_pattern_data_write,
+	.size = 100,
+};
 
 static int ctr_led_probe(struct platform_device *pdev)
 {
@@ -62,6 +96,7 @@ static int ctr_led_probe(struct platform_device *pdev)
 	struct regmap *map;
 	struct ctr_led *led;
 	struct led_classdev_mc *mc_led;
+	int ret;
 
 	dev = &pdev->dev;
 	if (!dev->parent)
@@ -80,6 +115,7 @@ static int ctr_led_probe(struct platform_device *pdev)
 
 	led->map = map;
 	led->io_addr = io_addr;
+	mutex_init(&led->lock);
 	dev_set_drvdata(dev, led);
 
 	mc_led = &led->led;
@@ -98,13 +134,18 @@ static int ctr_led_probe(struct platform_device *pdev)
 	mc_led->subled_info[1].color_index = LED_COLOR_ID_GREEN;
 	mc_led->subled_info[2].color_index = LED_COLOR_ID_BLUE;
 
-	return devm_led_classdev_multicolor_register(dev, mc_led);
+	ret = devm_led_classdev_multicolor_register(dev, mc_led);
+	if (ret)
+		return ret;
+
+	return sysfs_create_bin_file(&dev->kobj, &bin_attr_pattern_data);
 }
 
 static void ctr_led_remove(struct platform_device *pdev)
 {
 	struct ctr_led *led = dev_get_drvdata(&pdev->dev);
 	struct led_classdev *cdev = &led->led.led_cdev;
+	sysfs_remove_bin_file(&pdev->dev.kobj, &bin_attr_pattern_data);
 	ctr_led_brightness_set_blocking(cdev, 0);
 }
 

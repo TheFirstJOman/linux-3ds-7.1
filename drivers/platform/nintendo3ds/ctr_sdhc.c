@@ -25,6 +25,9 @@
 #include <linux/dmaengine.h>
 #include <linux/interrupt.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm.h>
+#include <linux/pm_wakeup.h>
+#include <linux/mmc/pm.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/dma-mapping.h>
@@ -1248,6 +1251,12 @@ static int ctr_sdhc_probe(struct platform_device *pdev)
 	 * is what keeps it from storming (see ctr_sdhc_sdio_irq).
 	 */
 	mmc->caps2 = MMC_CAP2_SDIO_IRQ_NOTHREAD;
+	if (host->fifo_addr == 0x10322000) {
+		mmc->pm_caps = MMC_PM_KEEP_POWER | MMC_PM_WAKE_SDIO_IRQ;
+		err = devm_device_init_wakeup(dev);
+		if (err)
+			goto free_dmachan;
+	}
 	mmc->ocr_avail = MMC_VDD_32_33 | MMC_VDD_33_34;
 
 	mmc->max_blk_size = 0x200;
@@ -1280,9 +1289,16 @@ static int ctr_sdhc_probe(struct platform_device *pdev)
 	/*
 	 * The DAT1 card interrupt (second GIC line): a light hard handler that
 	 * masks and hands off to the mmc core (see ctr_sdhc_sdio_irq).
+	 * Retain the IRQ number for NWM SDIO wake configuration.
 	 */
-	err = devm_request_irq(dev, platform_get_irq(pdev, 1),
-			       ctr_sdhc_sdio_irq, 0, dev_name(dev), host);
+	host->sdio_irq = platform_get_irq(pdev, 1);
+	if (host->sdio_irq < 0) {
+		err = host->sdio_irq;
+		goto free_mmc;
+	}
+
+	err = devm_request_irq(dev, host->sdio_irq, ctr_sdhc_sdio_irq, 0,
+			       dev_name(dev), host);
 	if (err)
 		goto free_mmc;
 
@@ -1308,6 +1324,60 @@ static const struct of_device_id ctr_sdhc_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, ctr_sdhc_of_match);
 
+#ifdef CONFIG_PM_SLEEP
+static int ctr_sdhc_suspend(struct device *dev)
+{
+	struct ctr_sdhc *host = dev_get_drvdata(dev);
+	struct mmc_host *mmc = host->mmc;
+	int ret;
+
+	/* Only the NWM/Wi-Fi controller has a DAT1 wake connection. */
+	if (host->fifo_addr != 0x10322000 || !device_may_wakeup(dev))
+		return 0;
+
+	/* The SDIO function driver must have requested both suspend features. */
+	if ((mmc->pm_flags & (MMC_PM_KEEP_POWER | MMC_PM_WAKE_SDIO_IRQ)) !=
+	    (MMC_PM_KEEP_POWER | MMC_PM_WAKE_SDIO_IRQ))
+		return 0;
+
+	ret = enable_irq_wake(host->sdio_irq);
+	if (ret) {
+		dev_err(dev, "failed to enable SDIO DAT1 wake IRQ: %d\n", ret);
+		return ret;
+	}
+
+	host->sdio_irq_wake_enabled = true;
+	dev_dbg(dev, "SDIO DAT1 IRQ armed as a system wake source\n");
+	return 0;
+}
+
+static int ctr_sdhc_resume(struct device *dev)
+{
+	struct ctr_sdhc *host = dev_get_drvdata(dev);
+	int ret;
+
+	if (!host->sdio_irq_wake_enabled)
+		return 0;
+
+	ret = disable_irq_wake(host->sdio_irq);
+	if (ret) {
+		dev_err(dev, "failed to disable SDIO DAT1 wake IRQ: %d\n", ret);
+		return ret;
+	}
+
+	host->sdio_irq_wake_enabled = false;
+	dev_dbg(dev, "SDIO DAT1 wake IRQ disarmed\n");
+	return 0;
+}
+
+static const struct dev_pm_ops ctr_sdhc_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(ctr_sdhc_suspend, ctr_sdhc_resume)
+};
+#define CTR_SDHC_PM_OPS (&ctr_sdhc_pm_ops)
+#else
+#define CTR_SDHC_PM_OPS NULL
+#endif
+
 static struct platform_driver ctr_sdhc_driver = {
 	.probe = ctr_sdhc_probe,
 
@@ -1315,6 +1385,7 @@ static struct platform_driver ctr_sdhc_driver = {
 		.name = DRIVER_NAME,
 		.owner = THIS_MODULE,
 		.of_match_table = of_match_ptr(ctr_sdhc_of_match),
+		.pm = CTR_SDHC_PM_OPS,
 	},
 };
 

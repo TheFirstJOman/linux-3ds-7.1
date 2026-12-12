@@ -39,6 +39,7 @@ static void __init ctr_dt_init_machine(void)
 	ctr_pdn_setup();
 
 	of_platform_default_populate(NULL, NULL, NULL);
+
 }
 
 static const char __initconst *ctr_dt_platform_compat[] = {

@@ -107,6 +107,10 @@ typedef struct {
 	__u8 b[16];
 } guid_t;
 
+#ifdef __APPLE__
+#define uuid_t nacre_kernel_uuid_t
+#endif
+
 typedef struct {
 	__u8 b[16];
 } uuid_t;
@@ -122,6 +126,10 @@ typedef struct {
  * even potentially has different endianness and word sizes, since
  * we handle those differences explicitly below */
 #include "../../include/linux/mod_devicetable.h"
+
+#ifdef __APPLE__
+#undef uuid_t
+#endif
 
 struct devtable {
 	const char *device_id;

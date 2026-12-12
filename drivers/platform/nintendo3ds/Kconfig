@@ -68,6 +68,24 @@ config CTR_TSC_TOUCH
 	help
 	  TODO
 
+config CTR_TSC_VKB
+	bool "Legacy on-screen keyboard"
+	depends on CTR_TSC_TOUCH
+	default y
+	help
+	  Compile the legacy virtual keyboard drawn directly onto the Nintendo
+	  3DS bottom LCD. It is enabled by default and can be disabled at runtime
+	  through the virtual_keyboard sysfs attribute; touchscreen coordinates
+	  are then reported to userspace as ABS_X/ABS_Y with BTN_TOUCH events.
+
+config CTR_BACKLIGHT
+	bool "Nintendo 3DS dual LCD backlight"
+	depends on HAS_IOMEM
+	select BACKLIGHT_CLASS_DEVICE
+	default y
+	help
+	  Expose the top and bottom Nintendo 3DS LCD backlights through
+	  /sys/class/backlight/nintendo3ds/brightness.
 
 config CTR_I2C
 	tristate "Nintendo 3DS I2C driver"
@@ -130,5 +148,13 @@ config CTR_MCUACCEL
 	help
 	  TODO
 
+
+config CTR_MCUCONTROL
+	tristate "Nintendo 3DS MCU slider and 3D indicator controls"
+	depends on CTR_MCU
+	default y
+	help
+	  Expose MCU slider position, model information, and 3D indicator
+	  control through the MCU parent regmap and sysfs.
 
 endif # NINTENDO3DS_PLATFORM_DEVICES

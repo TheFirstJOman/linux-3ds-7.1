@@ -18,6 +18,9 @@
 #include <linux/regmap.h>
 #include <linux/jiffies.h>
 #include <linux/platform_device.h>
+#include <linux/kernel.h>
+#include <linux/mutex.h>
+#include <linux/sysfs.h>
 
 #include <linux/font.h>
 #include <asm/io.h>
@@ -33,16 +36,18 @@ int nintendo3ds_bottom_lcd_draw_text(const struct font_desc *font, int x, int y,
 #define CIRCLE_PAD_THRESHOLD		150
 #define CIRCLE_PAD_FACTOR		150
 
+#ifdef CONFIG_CTR_TSC_VKB
 #define VKB_ROWS (8)
 #define VKB_COLS (14)
 
-
 #define LEFT_SHIFTED  BIT(0)
 #define RIGHT_SHIFTED BIT(1)
+#endif /* CONFIG_CTR_TSC_VKB */
 
 #define TOUCH_REG(reg)	((0x67 << 7) | (reg)) /* bank 67h, register xxh */
 #define TOUCH_FIFO_REG	((0xFB << 7) | 0x01) /* bank FBh, register 01h */
 
+#ifdef CONFIG_CTR_TSC_VKB
 struct vkb_ctx_t {
 	const struct font_desc *font;
 	unsigned int key_locked[VKB_ROWS][VKB_COLS / sizeof(int) + 1];
@@ -54,14 +59,19 @@ struct vkb_ctx_t {
 	int held_col;
 	char shifted;
 };
+#endif /* CONFIG_CTR_TSC_VKB */
 
 struct touch_hid {
 	struct device *dev;
 	struct regmap *map;
 	struct input_dev *input_dev;
 
+#ifdef CONFIG_CTR_TSC_VKB
 	struct vkb_ctx_t vkb;
 	unsigned long touch_jiffies;
+#endif
+	struct mutex lock;
+	bool virtual_keyboard_enabled;
 	bool pendown;
 };
 
@@ -70,6 +80,7 @@ struct touch_fifo_data {
 	u16 cpad[2][8];
 } __packed;
 
+#ifdef CONFIG_CTR_TSC_VKB
 /* VKB stuff */
 static const char *vkb_map_normal[VKB_ROWS][VKB_COLS] = {
 	{"Psc", "SLk", "Ps", "Ins", "Del", "Hom", "End", "PU", "PD", NULL, NULL, NULL, NULL, NULL},
@@ -174,6 +185,99 @@ static int vkb_init(struct vkb_ctx_t *vkb)
 	return 0;
 }
 /* End VKB stuff */
+#endif /* CONFIG_CTR_TSC_VKB */
+
+
+#ifdef CONFIG_CTR_TSC_VKB
+static bool touch_vkb_release_keys(struct touch_hid *touch_hid)
+{
+	struct vkb_ctx_t *vkb = &touch_hid->vkb;
+	struct input_dev *input = touch_hid->input_dev;
+	bool sync = false;
+	int i, j;
+
+	if (vkb->last_key && !vkb->locked_key) {
+		input_report_key(input, vkb->last_key, 0);
+		sync = true;
+	}
+	for (i = 0; i < VKB_ROWS; i++) {
+		for (j = 0; j < VKB_COLS; j++) {
+			unsigned int mask = BIT(j % sizeof(int));
+			unsigned int *word = &vkb->key_locked[i][j / sizeof(int)];
+			if (*word & mask) {
+				if (vkb_map_keys[i][j])
+					input_report_key(input, vkb_map_keys[i][j], 0);
+				*word &= ~mask;
+				sync = true;
+			}
+		}
+	}
+	vkb->last_key = 0;
+	vkb->locked_key = false;
+	vkb->shifted = 0;
+	touch_hid->pendown = false;
+	return sync;
+}
+#endif
+
+static ssize_t virtual_keyboard_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct input_dev *input = to_input_dev(dev);
+	struct touch_hid *touch_hid = input_get_drvdata(input);
+	bool enabled;
+
+	mutex_lock(&touch_hid->lock);
+	enabled = touch_hid->virtual_keyboard_enabled;
+	mutex_unlock(&touch_hid->lock);
+	return sysfs_emit(buf, "%u\n", enabled);
+}
+
+static ssize_t virtual_keyboard_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct input_dev *input = to_input_dev(dev);
+	struct touch_hid *touch_hid = input_get_drvdata(input);
+	bool enabled;
+	bool sync = false;
+	int ret;
+
+	ret = kstrtobool(buf, &enabled);
+	if (ret)
+		return ret;
+#ifndef CONFIG_CTR_TSC_VKB
+	if (enabled)
+		return -EOPNOTSUPP;
+#endif
+	mutex_lock(&touch_hid->lock);
+	if (enabled == touch_hid->virtual_keyboard_enabled)
+		goto out;
+#ifdef CONFIG_CTR_TSC_VKB
+	if (touch_hid->virtual_keyboard_enabled) {
+		sync = touch_vkb_release_keys(touch_hid);
+	} else if (touch_hid->pendown) {
+		input_report_key(input, BTN_TOUCH, 0);
+		sync = true;
+	}
+#else
+	if (touch_hid->pendown) {
+		input_report_key(input, BTN_TOUCH, 0);
+		sync = true;
+	}
+#endif
+	touch_hid->pendown = false;
+	touch_hid->virtual_keyboard_enabled = enabled;
+#ifdef CONFIG_CTR_TSC_VKB
+	if (enabled)
+		vkb_init(&touch_hid->vkb);
+#endif
+	if (sync)
+		input_sync(input);
+out:
+	mutex_unlock(&touch_hid->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(virtual_keyboard);
 
 static int touch_initialize(struct regmap *map)
 {
@@ -233,7 +337,9 @@ static int touch_request_data(struct regmap *map, u8 *buffer)
 static void touch_input_poll(struct input_dev *input)
 {
 	struct touch_hid *touch_hid = input_get_drvdata(input);
+#ifdef CONFIG_CTR_TSC_VKB
 	struct vkb_ctx_t *vkb = &touch_hid->vkb;
+#endif
 
 	u8 raw_data[0x40] __attribute__((aligned(sizeof(u32))));
 	bool pendown;
@@ -244,19 +350,18 @@ static void touch_input_poll(struct input_dev *input)
 	s16 raw_circlepad_x;
 	s16 raw_circlepad_y;
 	bool sync = false;
-	int i, j, err;
+	int err;
+#ifdef CONFIG_CTR_TSC_VKB
+	int i, j;
+#endif
 
+	mutex_lock(&touch_hid->lock);
 	err = touch_request_data(touch_hid->map, raw_data);
 	if (err == -ENODATA)
-		return;
+		goto out;
 
-	if (err) {
-		/*
-			something bad happened
-			TODO: reboot the controller or something?
-		*/
-		return;
-	}
+	if (err)
+		goto out;
 
 	raw_circlepad_x =
 		(s16)le16_to_cpu(((raw_data[0x24] << 8) | raw_data[0x25]) & 0xFFF) - 2048;
@@ -277,6 +382,33 @@ static void touch_input_poll(struct input_dev *input)
 
 	pendown = !(raw_data[0] & BIT(4));
 
+	if (!touch_hid->virtual_keyboard_enabled) {
+	/* Report physical touchscreen coordinates directly to userspace. */
+	if (pendown) {
+		raw_touch_x = le16_to_cpu((raw_data[0] << 8) | raw_data[1]);
+		raw_touch_y = le16_to_cpu((raw_data[10] << 8) | raw_data[11]);
+
+		screen_touch_x = (u16)((u32)raw_touch_x * 320 / MAX_12BIT);
+		screen_touch_y = (u16)((u32)raw_touch_y * 240 / MAX_12BIT);
+		if (screen_touch_x >= 320)
+			screen_touch_x = 319;
+		if (screen_touch_y >= 240)
+			screen_touch_y = 239;
+
+		input_report_abs(input, ABS_X, screen_touch_x);
+		input_report_abs(input, ABS_Y, screen_touch_y);
+		if (!touch_hid->pendown)
+			input_report_key(input, BTN_TOUCH, 1);
+		touch_hid->pendown = true;
+		sync = true;
+	} else if (touch_hid->pendown) {
+		touch_hid->pendown = false;
+		input_report_key(input, BTN_TOUCH, 0);
+		sync = true;
+	}
+	}
+#ifdef CONFIG_CTR_TSC_VKB
+	else {
 	if (pendown) {
 		if(!touch_hid->pendown) {
 			raw_touch_x = le16_to_cpu((raw_data[0]  << 8) | raw_data[1]);
@@ -354,15 +486,20 @@ static void touch_input_poll(struct input_dev *input)
 
 		vkb->last_key = 0;
 	}
-
+	}
+#endif /* CONFIG_CTR_TSC_VKB */
 	if(sync)
 		input_sync(input);
+out:
+	mutex_unlock(&touch_hid->lock);
 }
 
 static int touch_hid_probe(struct platform_device *pdev)
 {
 	int err;
+#ifdef CONFIG_CTR_TSC_VKB
 	int i, j;
+#endif
 	struct device *dev;
 	struct input_dev *input;
 	struct regmap *map;
@@ -387,6 +524,8 @@ static int touch_hid_probe(struct platform_device *pdev)
 	}
 
 	input_set_drvdata(input, touch_hid);
+	mutex_init(&touch_hid->lock);
+	touch_hid->virtual_keyboard_enabled = IS_ENABLED(CONFIG_CTR_TSC_VKB);
 	input->name = "Nintendo 3DS touch HID";
 	input->phys = DRIVER_NAME "/input0";
 
@@ -399,7 +538,12 @@ static int touch_hid_probe(struct platform_device *pdev)
 	set_bit(REL_Y, input->relbit);
 	set_bit(REL_WHEEL, input->relbit);
 
-	/* Enable VKB keys */
+	input_set_abs_params(input, ABS_X, 0, 319, 0, 0);
+	input_set_abs_params(input, ABS_Y, 0, 239, 0, 0);
+	input_set_capability(input, EV_KEY, BTN_TOUCH);
+
+#ifdef CONFIG_CTR_TSC_VKB
+	/* Register legacy keyboard keys as well as native touch axes. */
 	set_bit(EV_KEY, input->evbit);
 	input_set_capability(input, EV_MSC, MSC_SCAN);
 
@@ -409,7 +553,7 @@ static int touch_hid_probe(struct platform_device *pdev)
 				set_bit(vkb_map_keys[i][j], input->keybit);
 		}
 	}
-
+#endif
 	touch_hid->map = map;
 	touch_hid->input_dev = input;
 	platform_set_drvdata(pdev, touch_hid);
@@ -437,9 +581,28 @@ static int touch_hid_probe(struct platform_device *pdev)
 		return err;
 	}
 
+#ifdef CONFIG_CTR_TSC_VKB
+	mutex_lock(&touch_hid->lock);
 	vkb_init(&touch_hid->vkb);
+	mutex_unlock(&touch_hid->lock);
+#endif
+
+	err = device_create_file(&input->dev, &dev_attr_virtual_keyboard);
+	if (err) {
+		pr_err("failed to create virtual_keyboard switch (%d)\n", err);
+		return err;
+	}
 
 	return 0;
+}
+
+
+static void touch_hid_remove(struct platform_device *pdev)
+{
+	struct touch_hid *touch_hid = platform_get_drvdata(pdev);
+
+	device_remove_file(&touch_hid->input_dev->dev, &dev_attr_virtual_keyboard);
+	touch_disable(touch_hid->map);
 }
 
 static const struct of_device_id touch_hid_dt_ids[] = {
@@ -450,6 +613,7 @@ MODULE_DEVICE_TABLE(of, touch_hid_dt_ids);
 
 static struct platform_driver touch_hid_driver = {
 	.probe = touch_hid_probe,
+	.remove = touch_hid_remove,
 
 	.driver = {
 		.name	= DRIVER_NAME,

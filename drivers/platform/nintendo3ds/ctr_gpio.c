@@ -11,6 +11,7 @@
 
 #include <linux/io.h>
 #include <linux/irq.h>
+#include <linux/mutex.h>
 #include <linux/init.h>
 #include <linux/slab.h>
 #include <linux/kernel.h>
@@ -33,6 +34,10 @@ struct ctr_gpio {
 
 	struct gpio_generic_chip chip;
 	struct irq_chip irqc;
+	int *parent_irqs;
+	unsigned int num_parent_irqs;
+	unsigned int wake_users;
+	struct mutex wake_lock;
 };
 
 static void ctr_gpio_irqhandler(struct irq_desc *desc)
@@ -121,6 +126,67 @@ static int ctr_gpio_irq_set_type(struct irq_data *data, unsigned int type)
 	return 0;
 }
 
+
+/*
+ * All parent GIC interrupts share the same chained handler, which scans
+ * the complete GPIO block. Keep every parent route wake-enabled while
+ * at least one GPIO interrupt is configured as a wake source.
+ */
+static int ctr_gpio_irq_set_wake(struct irq_data *data, unsigned int enable)
+{
+	struct ctr_gpio *gpio =
+		gpiochip_get_data(irq_data_get_irq_chip_data(data));
+	unsigned int i;
+	int ret = 0;
+
+	mutex_lock(&gpio->wake_lock);
+
+	if (enable) {
+		if (gpio->wake_users) {
+			gpio->wake_users++;
+			goto out;
+		}
+
+		for (i = 0; i < gpio->num_parent_irqs; i++) {
+			ret = enable_irq_wake(gpio->parent_irqs[i]);
+			if (ret) {
+				while (i) {
+					i--;
+					disable_irq_wake(gpio->parent_irqs[i]);
+				}
+				goto out;
+			}
+		}
+
+		gpio->wake_users = 1;
+	} else {
+		if (!gpio->wake_users) {
+			ret = -EINVAL;
+			goto out;
+		}
+
+		if (--gpio->wake_users == 0) {
+			for (i = 0; i < gpio->num_parent_irqs; i++) {
+				ret = disable_irq_wake(gpio->parent_irqs[i]);
+				if (ret) {
+					unsigned int j = i;
+
+					while (j) {
+						j--;
+						enable_irq_wake(gpio->parent_irqs[j]);
+					}
+					gpio->wake_users = 1;
+					goto out;
+				}
+			}
+		}
+	}
+
+out:
+	mutex_unlock(&gpio->wake_lock);
+	return ret;
+}
+
 static int ctr_gpiointc_probe(struct platform_device *pdev)
 {
 	u32 ngpios;
@@ -137,6 +203,7 @@ static int ctr_gpiointc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	gpio->dev = dev;
+	mutex_init(&gpio->wake_lock);
 	gpio->dat = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(gpio->dat))
 		return PTR_ERR(gpio->dat);
@@ -191,18 +258,25 @@ static int ctr_gpiointc_probe(struct platform_device *pdev)
 		gpio->irqc.irq_mask = ctr_gpio_irq_mask;
 		gpio->irqc.irq_unmask = ctr_gpio_irq_unmask;
 		gpio->irqc.irq_set_type = ctr_gpio_irq_set_type;
+		gpio->irqc.irq_set_wake = ctr_gpio_irq_set_wake;
 
 		girq = &gpio->chip.gc.irq;
 		girq->chip = &gpio->irqc;
 		girq->parent_handler = ctr_gpio_irqhandler;
 		girq->num_parents = irq_count;
-		girq->parents = devm_kcalloc(
-			dev, irq_count, sizeof(*girq->parents), GFP_KERNEL);
-		if (!girq->parents)
+		gpio->parent_irqs = devm_kcalloc(
+			dev, irq_count, sizeof(*gpio->parent_irqs), GFP_KERNEL);
+		if (!gpio->parent_irqs)
 			return -ENOMEM;
 
-		for (i = 0; i < irq_count; i++)
-			girq->parents[i] = platform_get_irq(pdev, i);
+		gpio->num_parent_irqs = irq_count;
+		girq->parents = gpio->parent_irqs;
+
+		for (i = 0; i < irq_count; i++) {
+			gpio->parent_irqs[i] = platform_get_irq(pdev, i);
+			if (gpio->parent_irqs[i] < 0)
+				return gpio->parent_irqs[i];
+		}
 
 		girq->default_type = IRQ_TYPE_NONE;
 		girq->handler = handle_simple_irq;

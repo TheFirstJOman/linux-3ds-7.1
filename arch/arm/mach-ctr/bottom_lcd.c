@@ -70,13 +70,18 @@ void nintendo3ds_bottom_lcd_draw_pixel(int x, int y, unsigned int color)
 {
 	u8 __iomem *dst;
 
-	if (x < 0 || y < 0)
+	if (!bottom_lcd_fb ||
+	    x < 0 || x >= NINTENDO3DS_LCD_BOT_WIDTH ||
+	    y < 0 || y >= NINTENDO3DS_LCD_BOT_HEIGHT)
 		return;
 
-	dst = bottom_lcd_fb + ((NINTENDO3DS_LCD_BOT_HEIGHT - y - 1) +
-		x * NINTENDO3DS_LCD_BOT_HEIGHT) * 3;
-	iowrite8((color >> 0 ) & 0xFF, dst + 0);
-	iowrite16((color >> 8 ) & 0xFFFF, dst + 1);
+	dst = bottom_lcd_fb +
+		((NINTENDO3DS_LCD_BOT_HEIGHT - y - 1) +
+		 x * NINTENDO3DS_LCD_BOT_HEIGHT) * 3;
+
+	iowrite8(color & 0xFF, dst);
+	iowrite8((color >> 8) & 0xFF, dst + 1);
+	iowrite8((color >> 16) & 0xFF, dst + 2);
 }
 
 void nintendo3ds_bottom_lcd_draw_fillrect(int x, int y, int w, int h, unsigned int color)

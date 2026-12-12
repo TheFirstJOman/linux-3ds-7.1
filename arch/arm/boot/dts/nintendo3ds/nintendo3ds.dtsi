@@ -204,6 +204,11 @@
 					reg = <0x0A>;
 				};
 
+				mcu-control@8 {
+					compatible = "nintendo,3dsmcu-control";
+					reg = <0x08>;
+				};
+
 				mcu-led@2d {
 					compatible = "nintendo,3dsmcu-led";
 					reg = <0x2D>;
@@ -462,6 +467,21 @@
 			interrupts = <4 IRQ_TYPE_LEVEL_HIGH>;
 			label = "Wireless";
 		};
+
+		shell-close {
+			linux,code = <KEY_SLEEP>;
+			interrupts = <5 IRQ_TYPE_LEVEL_HIGH>;
+			label = "Shell close";
+		};
+
+		shell-open {
+			linux,code = <KEY_WAKEUP>;
+			interrupts = <6 IRQ_TYPE_LEVEL_HIGH>;
+			label = "Shell open";
+			wakeup-source;
+		};
+
+
 	};
 
 	hid_buttons {

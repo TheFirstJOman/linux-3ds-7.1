@@ -165,6 +165,10 @@ struct ctr_sdhc {
 	struct mmc_host *mmc;
 	struct clk *sdclk;
 
+	/* NWM in-band DAT1 IRQ retained for system wake configuration. */
+	int sdio_irq;
+	bool sdio_irq_wake_enabled;
+
 	/* transfer being handled */
 	struct mmc_request *mrq;
 	bool app_cmd_pending;
