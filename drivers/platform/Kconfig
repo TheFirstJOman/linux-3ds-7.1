@@ -22,3 +22,6 @@ source "drivers/platform/arm64/Kconfig"
 source "drivers/platform/raspberrypi/Kconfig"
 
 source "drivers/platform/wmi/Kconfig"
+
+# Nintendo 3DS platform support
+source "drivers/platform/nintendo3ds/Kconfig"

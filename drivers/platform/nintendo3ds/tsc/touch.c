@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * tsc/touch.c
+ *
+ * Copyright (C) 2016 Sergi Granell
+ * Copyright (C) 2017 Paul LaMendola
+ * Copyright (C) 2020-2021 Santiago Herrera
+ * based on ad7879-spi.c
+ */
+
+#define DRIVER_NAME	"3dstsc-touch"
+#define pr_fmt(fmt)	DRIVER_NAME ": " fmt
+
+#include <linux/of.h>
+#include <linux/delay.h>
+#include <linux/input.h>
+#include <linux/module.h>
+#include <linux/regmap.h>
+#include <linux/jiffies.h>
+#include <linux/platform_device.h>
+#include <linux/kernel.h>
+#include <linux/mutex.h>
+#include <linux/sysfs.h>
+
+#include <linux/font.h>
+#include <asm/io.h>
+
+#define HIGHLIGHT_COLOR 0xFF0000
+#define COLOR_BLACK		0x000000
+#define COLOR_WHITE		0xFFFFFF
+void nintendo3ds_bottom_lcd_clear_screen(unsigned int color);
+int nintendo3ds_bottom_lcd_draw_text(const struct font_desc *font, int x, int y, unsigned int fgcolor, unsigned int bgcolor, const char *text);
+
+#define POLL_INTERVAL_DEFAULT		33 /* ~30fps */
+#define MAX_12BIT			((1 << 12) - 1)
+#define CIRCLE_PAD_THRESHOLD		150
+#define CIRCLE_PAD_FACTOR		150
+
+#ifdef CONFIG_CTR_TSC_VKB
+#define VKB_ROWS (8)
+#define VKB_COLS (14)
+
+#define LEFT_SHIFTED  BIT(0)
+#define RIGHT_SHIFTED BIT(1)
+#endif /* CONFIG_CTR_TSC_VKB */
+
+#define TOUCH_REG(reg)	((0x67 << 7) | (reg)) /* bank 67h, register xxh */
+#define TOUCH_FIFO_REG	((0xFB << 7) | 0x01) /* bank FBh, register 01h */
+
+#ifdef CONFIG_CTR_TSC_VKB
+struct vkb_ctx_t {
+	const struct font_desc *font;
+	unsigned int key_locked[VKB_ROWS][VKB_COLS / sizeof(int) + 1];
+	unsigned int x_offsets[VKB_ROWS][VKB_COLS];
+	unsigned char x_sizes[VKB_ROWS][VKB_COLS];
+	unsigned char last_key;
+	bool locked_key;
+	int held_row;
+	int held_col;
+	char shifted;
+};
+#endif /* CONFIG_CTR_TSC_VKB */
+
+struct touch_hid {
+	struct device *dev;
+	struct regmap *map;
+	struct input_dev *input_dev;
+
+#ifdef CONFIG_CTR_TSC_VKB
+	struct vkb_ctx_t vkb;
+	unsigned long touch_jiffies;
+#endif
+	struct mutex lock;
+	bool virtual_keyboard_enabled;
+	bool pendown;
+};
+
+struct touch_fifo_data {
+	u16 touch[2][5];
+	u16 cpad[2][8];
+} __packed;
+
+#ifdef CONFIG_CTR_TSC_VKB
+/* VKB stuff */
+static const char *vkb_map_normal[VKB_ROWS][VKB_COLS] = {
+	{"Psc", "SLk", "Ps", "Ins", "Del", "Hom", "End", "PU", "PD", NULL, NULL, NULL, NULL, NULL},
+	{" Esc ", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", NULL},
+	{" ` ", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "BaSp"},
+	{"Tab ", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]", " \\ "},
+	{"Caps ", "a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "Entr", NULL},
+	{"LShif ", "z", "x", "c", "v", "b", "n", "m", ",", ".", "/", "RShif", NULL, NULL},
+	{"Ctrl ", "M", "Alt", "Space", "Alt", "M", "Mnu", "Ctrl", NULL, NULL, NULL, NULL, NULL, NULL}
+};
+static const char *vkb_map_shift[VKB_ROWS][VKB_COLS] = {
+	{"Psc", "SLk", "Ps", "Ins", "Del", "Hom", "End", "PU", "PD", NULL, NULL, NULL, NULL, NULL},
+	{"Esc  ", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", NULL},
+	{"`  ", "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "_", "+", "BaSp"},
+	{"Tab ", "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "{", "}", "  |"},
+	{"Caps ", "A", "S", "D", "F", "G", "H", "J", "K", "L", ":", "\"", "Entr", NULL},
+	{"LShif ", "Z", "X", "C", "V", "B", "N", "M", "<", ">", "?", "RShif", NULL, NULL},
+	{"Ctrl ", "M", "Alt", "Space", "Alt", "M", "Mnu", "Ctrl", NULL, NULL, NULL, NULL, NULL, NULL}
+};
+static const char vkb_map_keys[VKB_ROWS][VKB_COLS] = {
+	{KEY_SYSRQ, KEY_SCROLLLOCK, KEY_PAUSE, KEY_INSERT, KEY_DELETE, KEY_HOME, KEY_END, KEY_PAGEUP, KEY_PAGEDOWN, 0, 0, 0, 0, 0},
+	{KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12, 0},
+	{KEY_GRAVE, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0, KEY_MINUS, KEY_EQUAL, KEY_BACKSPACE},
+	{KEY_TAB, KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P, KEY_LEFTBRACE, KEY_RIGHTBRACE, KEY_BACKSLASH},
+	{KEY_CAPSLOCK, KEY_A, KEY_S, KEY_D, KEY_F, KEY_G, KEY_H, KEY_J, KEY_K, KEY_L, KEY_SEMICOLON, KEY_APOSTROPHE, KEY_ENTER, 0},
+	{KEY_LEFTSHIFT, KEY_Z, KEY_X, KEY_C, KEY_V, KEY_B, KEY_N, KEY_M, KEY_COMMA, KEY_DOT, KEY_SLASH, KEY_RIGHTSHIFT, 0, 0},
+	{KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTALT, KEY_SPACE, KEY_RIGHTALT, KEY_RIGHTMETA, KEY_MENU, KEY_RIGHTCTRL, 0, 0, 0, 0, 0, 0}
+};
+
+static void vkb_draw_key(const struct vkb_ctx_t *vkb, int row, int col) {
+	unsigned int color;
+
+	if(vkb->key_locked[row][col / sizeof(int)] & BIT(col % sizeof(int)))
+		color = HIGHLIGHT_COLOR;
+	else
+		color = COLOR_WHITE;
+
+	if(vkb->shifted) {
+		if(vkb_map_shift[row][col]) {
+			if (row == 1 || row == 6 || vkb_map_normal[row][col][1] != '\0')
+				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, COLOR_BLACK, color,
+						                               vkb_map_shift[row][col]);
+			else
+				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, color, COLOR_BLACK,
+						                               vkb_map_shift[row][col]);
+		}
+	} else {
+		if(vkb_map_normal[row][col]) {
+			if (row == 1 || row == 6 || vkb_map_normal[row][col][1] != '\0')
+				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, COLOR_BLACK, color,
+						                               vkb_map_normal[row][col]);
+			else
+				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, color, COLOR_BLACK,
+						                               vkb_map_normal[row][col]);
+		}
+	}
+}
+
+static void vkb_draw_bottom_lcd(const struct vkb_ctx_t *vkb)
+{
+	int i, j;
+
+	for (j = 0; j < VKB_ROWS; j++) {
+		for (i = 0; i < VKB_COLS; i++) {
+			vkb_draw_key(vkb, j, i);
+		}
+	}
+}
+
+static int vkb_init(struct vkb_ctx_t *vkb)
+{
+	int x, i, j;
+
+	vkb->font = find_font("10x18");
+	vkb->last_key = 0;
+	vkb->locked_key = false;
+	vkb->shifted = false;
+
+	for(j = 0; j < VKB_ROWS; j++) {
+		x = 0;
+		for(i = 0; i < VKB_COLS; i++) {
+			if (!vkb_map_normal[j][i]) {
+				vkb->x_sizes[j][i] = 0;
+				vkb->x_offsets[j][i] = 0;
+				continue;
+			}
+			vkb->x_offsets[j][i] = x;
+			vkb->x_sizes[j][i] = strlen(vkb_map_normal[j][i]) * vkb->font->width;
+			x = x + vkb->x_sizes[j][i] + vkb->font->width;
+		}
+	}
+
+	for(j = 0; j < VKB_ROWS; j++) {
+		for(i = 0; i < VKB_COLS / sizeof(int) + 1; i++) {
+			vkb->key_locked[j][i] = 0;
+		}
+	}
+
+	nintendo3ds_bottom_lcd_clear_screen(COLOR_BLACK);
+	vkb_draw_bottom_lcd(vkb);
+
+	return 0;
+}
+/* End VKB stuff */
+#endif /* CONFIG_CTR_TSC_VKB */
+
+
+#ifdef CONFIG_CTR_TSC_VKB
+static bool touch_vkb_release_keys(struct touch_hid *touch_hid)
+{
+	struct vkb_ctx_t *vkb = &touch_hid->vkb;
+	struct input_dev *input = touch_hid->input_dev;
+	bool sync = false;
+	int i, j;
+
+	if (vkb->last_key && !vkb->locked_key) {
+		input_report_key(input, vkb->last_key, 0);
+		sync = true;
+	}
+	for (i = 0; i < VKB_ROWS; i++) {
+		for (j = 0; j < VKB_COLS; j++) {
+			unsigned int mask = BIT(j % sizeof(int));
+			unsigned int *word = &vkb->key_locked[i][j / sizeof(int)];
+			if (*word & mask) {
+				if (vkb_map_keys[i][j])
+					input_report_key(input, vkb_map_keys[i][j], 0);
+				*word &= ~mask;
+				sync = true;
+			}
+		}
+	}
+	vkb->last_key = 0;
+	vkb->locked_key = false;
+	vkb->shifted = 0;
+	touch_hid->pendown = false;
+	return sync;
+}
+#endif
+
+static ssize_t virtual_keyboard_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct input_dev *input = to_input_dev(dev);
+	struct touch_hid *touch_hid = input_get_drvdata(input);
+	bool enabled;
+
+	mutex_lock(&touch_hid->lock);
+	enabled = touch_hid->virtual_keyboard_enabled;
+	mutex_unlock(&touch_hid->lock);
+	return sysfs_emit(buf, "%u\n", enabled);
+}
+
+static ssize_t virtual_keyboard_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct input_dev *input = to_input_dev(dev);
+	struct touch_hid *touch_hid = input_get_drvdata(input);
+	bool enabled;
+	bool sync = false;
+	int ret;
+
+	ret = kstrtobool(buf, &enabled);
+	if (ret)
+		return ret;
+#ifndef CONFIG_CTR_TSC_VKB
+	if (enabled)
+		return -EOPNOTSUPP;
+#endif
+	mutex_lock(&touch_hid->lock);
+	if (enabled == touch_hid->virtual_keyboard_enabled)
+		goto out;
+#ifdef CONFIG_CTR_TSC_VKB
+	if (touch_hid->virtual_keyboard_enabled) {
+		sync = touch_vkb_release_keys(touch_hid);
+	} else if (touch_hid->pendown) {
+		input_report_key(input, BTN_TOUCH, 0);
+		sync = true;
+	}
+#else
+	if (touch_hid->pendown) {
+		input_report_key(input, BTN_TOUCH, 0);
+		sync = true;
+	}
+#endif
+	touch_hid->pendown = false;
+	touch_hid->virtual_keyboard_enabled = enabled;
+#ifdef CONFIG_CTR_TSC_VKB
+	if (enabled)
+		vkb_init(&touch_hid->vkb);
+#endif
+	if (sync)
+		input_sync(input);
+out:
+	mutex_unlock(&touch_hid->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(virtual_keyboard);
+
+static int touch_initialize(struct regmap *map)
+{
+	/* magic init sequence */
+	static const struct reg_sequence initseq[] = {
+		REG_SEQ(TOUCH_REG(0x24), 0x98, 10),
+		REG_SEQ(TOUCH_REG(0x26), 0x00, 10),
+		REG_SEQ(TOUCH_REG(0x25), 0x43, 10),
+		REG_SEQ(TOUCH_REG(0x24), 0x18, 10),
+		REG_SEQ(TOUCH_REG(0x17), 0x43, 10),
+		REG_SEQ(TOUCH_REG(0x19), 0x69, 10),
+		REG_SEQ(TOUCH_REG(0x1B), 0x80, 10),
+		REG_SEQ(TOUCH_REG(0x27), 0x11, 10),
+		REG_SEQ(TOUCH_REG(0x26), 0xEC, 10),
+		REG_SEQ(TOUCH_REG(0x24), 0x18, 10),
+		REG_SEQ(TOUCH_REG(0x25), 0x53, 10)
+	};
+
+	return regmap_multi_reg_write(map, initseq, ARRAY_SIZE(initseq));
+}
+
+static int touch_enable(struct regmap *map)
+{
+	int err = regmap_update_bits(map, TOUCH_REG(0x26), 0x80, 0x80);
+	if (err) return err;
+
+	err = regmap_update_bits(map, TOUCH_REG(0x24), 0x80, 0x00);
+	if (err) return err;
+
+	return regmap_update_bits(map, TOUCH_REG(0x25), 0x3C, 0x10);
+}
+
+static int touch_disable(struct regmap *map)
+{
+	int err = regmap_update_bits(map, TOUCH_REG(0x26), 0x80, 0x00);
+	if (err) return err;
+
+	return regmap_update_bits(map, TOUCH_REG(0x24), 0x80, 0x80);
+}
+
+static int touch_request_data(struct regmap *map, u8 *buffer)
+{
+	int err;
+	unsigned int reg;
+
+	/* acknowledge touch? */
+	err = regmap_read(map, TOUCH_REG(0x26), &reg);
+	if (err) return err;
+
+	/* no new data available */
+	if (reg & BIT(1))
+		return -ENODATA;
+
+	return regmap_bulk_read(map, TOUCH_FIFO_REG, buffer, 0x34);
+}
+
+static void touch_input_poll(struct input_dev *input)
+{
+	struct touch_hid *touch_hid = input_get_drvdata(input);
+#ifdef CONFIG_CTR_TSC_VKB
+	struct vkb_ctx_t *vkb = &touch_hid->vkb;
+#endif
+
+	u8 raw_data[0x40] __attribute__((aligned(sizeof(u32))));
+	bool pendown;
+	u16 raw_touch_x;
+	u16 raw_touch_y;
+	u16 screen_touch_x;
+	u16 screen_touch_y;
+	s16 raw_circlepad_x;
+	s16 raw_circlepad_y;
+	bool sync = false;
+	int err;
+#ifdef CONFIG_CTR_TSC_VKB
+	int i, j;
+#endif
+
+	mutex_lock(&touch_hid->lock);
+	err = touch_request_data(touch_hid->map, raw_data);
+	if (err == -ENODATA)
+		goto out;
+
+	if (err)
+		goto out;
+
+	raw_circlepad_x =
+		(s16)le16_to_cpu(((raw_data[0x24] << 8) | raw_data[0x25]) & 0xFFF) - 2048;
+	raw_circlepad_y =
+		(s16)le16_to_cpu(((raw_data[0x14] << 8) | raw_data[0x15]) & 0xFFF) - 2048;
+
+	if (abs(raw_circlepad_x) > CIRCLE_PAD_THRESHOLD) {
+		input_report_rel(input, REL_X,
+				 -raw_circlepad_x / CIRCLE_PAD_FACTOR);
+		sync = true;
+	}
+
+	if (abs(raw_circlepad_y) > CIRCLE_PAD_THRESHOLD) {
+		input_report_rel(input, REL_Y,
+				 -raw_circlepad_y / CIRCLE_PAD_FACTOR);
+		sync = true;
+	}
+
+	pendown = !(raw_data[0] & BIT(4));
+
+	if (!touch_hid->virtual_keyboard_enabled) {
+	/* Report physical touchscreen coordinates directly to userspace. */
+	if (pendown) {
+		raw_touch_x = le16_to_cpu((raw_data[0] << 8) | raw_data[1]);
+		raw_touch_y = le16_to_cpu((raw_data[10] << 8) | raw_data[11]);
+
+		screen_touch_x = (u16)((u32)raw_touch_x * 320 / MAX_12BIT);
+		screen_touch_y = (u16)((u32)raw_touch_y * 240 / MAX_12BIT);
+		if (screen_touch_x >= 320)
+			screen_touch_x = 319;
+		if (screen_touch_y >= 240)
+			screen_touch_y = 239;
+
+		input_report_abs(input, ABS_X, screen_touch_x);
+		input_report_abs(input, ABS_Y, screen_touch_y);
+		if (!touch_hid->pendown)
+			input_report_key(input, BTN_TOUCH, 1);
+		touch_hid->pendown = true;
+		sync = true;
+	} else if (touch_hid->pendown) {
+		touch_hid->pendown = false;
+		input_report_key(input, BTN_TOUCH, 0);
+		sync = true;
+	}
+	}
+#ifdef CONFIG_CTR_TSC_VKB
+	else {
+	if (pendown) {
+		if(!touch_hid->pendown) {
+			raw_touch_x = le16_to_cpu((raw_data[0]  << 8) | raw_data[1]);
+			raw_touch_y = le16_to_cpu((raw_data[10] << 8) | raw_data[11]);
+
+			screen_touch_x = (u16)((u32)raw_touch_x * 320 / MAX_12BIT);
+			screen_touch_y = (u16)((u32)raw_touch_y * 240 / MAX_12BIT);
+
+			for(j = 0; j < VKB_ROWS; j++) {
+				for(i = 0; i < VKB_COLS; i++) {
+					if(vkb->x_sizes[j][i] > 0 &&
+					   screen_touch_x >= vkb->x_offsets[j][i] &&
+					   screen_touch_x < vkb->x_offsets[j][i] + vkb->x_sizes[j][i] &&
+					   screen_touch_y >= j * vkb->font->height * 2 &&
+					   screen_touch_y < (j + 1) * vkb->font->height * 2) {
+						touch_hid->pendown = true;
+
+						touch_hid->touch_jiffies = jiffies;
+
+						vkb->last_key = vkb_map_keys[j][i];
+						if(vkb->key_locked[j][i / sizeof(int)] & BIT(i % sizeof(int))) {
+							vkb->key_locked[j][i / sizeof(int)] &= ~BIT(i % sizeof(int));
+							input_report_key(input, vkb->last_key, 0);
+							if(vkb->last_key == KEY_LEFTSHIFT)
+								vkb->shifted &= ~LEFT_SHIFTED;
+							else if(vkb->last_key == KEY_RIGHTSHIFT)
+								vkb->shifted &= ~RIGHT_SHIFTED;
+
+							if(vkb->shifted == 0)
+								vkb_draw_bottom_lcd(vkb);
+
+							vkb->locked_key = true;
+
+							vkb_draw_key(vkb, j, i);
+						} else {
+							input_report_key(input, vkb->last_key, 1);
+						}
+
+						vkb->held_row = j;
+						vkb->held_col = i;
+
+						sync = true;
+						i = VKB_COLS;
+						j = VKB_ROWS;
+					}
+				}
+			}
+		} else {
+			if(!vkb->locked_key && time_is_before_jiffies(touch_hid->touch_jiffies + msecs_to_jiffies(500))) {
+				vkb->key_locked[vkb->held_row][vkb->held_col / sizeof(int)] |= BIT(vkb->held_col % sizeof(int));
+				vkb->locked_key = true;
+
+				if(vkb_map_keys[vkb->held_row][vkb->held_col] == KEY_LEFTSHIFT)
+					vkb->shifted |= LEFT_SHIFTED;
+				else if(vkb_map_keys[vkb->held_row][vkb->held_col] == KEY_RIGHTSHIFT)
+					vkb->shifted |= RIGHT_SHIFTED;
+
+				if(vkb->shifted != 0)
+					vkb_draw_bottom_lcd(vkb);
+
+				vkb_draw_key(vkb, vkb->held_row, vkb->held_col);
+			}
+		}
+	} else {
+		touch_hid->pendown = false;
+
+		if(vkb->locked_key) {
+			vkb->locked_key = false;
+		} else {
+			if(vkb->last_key) {
+				input_report_key(input, vkb->last_key, 0);
+				sync = true;
+			}
+		}
+
+		vkb->last_key = 0;
+	}
+	}
+#endif /* CONFIG_CTR_TSC_VKB */
+	if(sync)
+		input_sync(input);
+out:
+	mutex_unlock(&touch_hid->lock);
+}
+
+static int touch_hid_probe(struct platform_device *pdev)
+{
+	int err;
+#ifdef CONFIG_CTR_TSC_VKB
+	int i, j;
+#endif
+	struct device *dev;
+	struct input_dev *input;
+	struct regmap *map;
+	struct touch_hid *touch_hid;
+
+	dev = &pdev->dev;
+
+	map = dev_get_regmap(dev->parent, NULL);
+	if (!map)
+		return -ENODEV;
+
+	touch_hid = devm_kzalloc(dev, sizeof(*touch_hid), GFP_KERNEL);
+	if (!touch_hid) {
+		pr_err("failed to allocate memory for driver");
+		return -ENOMEM;
+	}
+
+	input = devm_input_allocate_device(dev);
+	if (!input){
+		pr_err("failed to allocate input device");
+		return -ENOMEM;
+	}
+
+	input_set_drvdata(input, touch_hid);
+	mutex_init(&touch_hid->lock);
+	touch_hid->virtual_keyboard_enabled = IS_ENABLED(CONFIG_CTR_TSC_VKB);
+	input->name = "Nintendo 3DS touch HID";
+	input->phys = DRIVER_NAME "/input0";
+
+	input->dev.parent = dev;
+	input->id.bustype = BUS_HOST;
+
+	/* circle pad/mouse stuff */
+	set_bit(EV_REL, input->evbit);
+	set_bit(REL_X, input->relbit);
+	set_bit(REL_Y, input->relbit);
+	set_bit(REL_WHEEL, input->relbit);
+
+	input_set_abs_params(input, ABS_X, 0, 319, 0, 0);
+	input_set_abs_params(input, ABS_Y, 0, 239, 0, 0);
+	input_set_capability(input, EV_KEY, BTN_TOUCH);
+
+#ifdef CONFIG_CTR_TSC_VKB
+	/* Register legacy keyboard keys as well as native touch axes. */
+	set_bit(EV_KEY, input->evbit);
+	input_set_capability(input, EV_MSC, MSC_SCAN);
+
+	for (i = 0; i < VKB_ROWS; i++) {
+		for (j = 0; j < VKB_COLS; j++) {
+			if (vkb_map_keys[i][j])
+				set_bit(vkb_map_keys[i][j], input->keybit);
+		}
+	}
+#endif
+	touch_hid->map = map;
+	touch_hid->input_dev = input;
+	platform_set_drvdata(pdev, touch_hid);
+
+	err = touch_initialize(touch_hid->map);
+	if (!err)
+		err = touch_enable(touch_hid->map);
+
+	if (err) {
+		pr_err("failed to initialize hardware (%d)\n", err);
+		return err;
+	}
+
+	err = input_setup_polling(input, touch_input_poll);
+	if (err) {
+		pr_err("failed to setup polling (%d)\n", err);
+		return err;
+	}
+
+	input_set_poll_interval(input, POLL_INTERVAL_DEFAULT);
+
+	err = input_register_device(input);
+	if (err) {
+		pr_err("failed to register input device (%d)\n", err);
+		return err;
+	}
+
+#ifdef CONFIG_CTR_TSC_VKB
+	mutex_lock(&touch_hid->lock);
+	vkb_init(&touch_hid->vkb);
+	mutex_unlock(&touch_hid->lock);
+#endif
+
+	err = device_create_file(&input->dev, &dev_attr_virtual_keyboard);
+	if (err) {
+		pr_err("failed to create virtual_keyboard switch (%d)\n", err);
+		return err;
+	}
+
+	return 0;
+}
+
+
+static void touch_hid_remove(struct platform_device *pdev)
+{
+	struct touch_hid *touch_hid = platform_get_drvdata(pdev);
+
+	device_remove_file(&touch_hid->input_dev->dev, &dev_attr_virtual_keyboard);
+	touch_disable(touch_hid->map);
+}
+
+static const struct of_device_id touch_hid_dt_ids[] = {
+	{ .compatible = "nintendo," DRIVER_NAME, },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, touch_hid_dt_ids);
+
+static struct platform_driver touch_hid_driver = {
+	.probe = touch_hid_probe,
+	.remove = touch_hid_remove,
+
+	.driver = {
+		.name	= DRIVER_NAME,
+		.owner	= THIS_MODULE,
+		.of_match_table	= of_match_ptr(touch_hid_dt_ids),
+	},
+};
+module_platform_driver(touch_hid_driver);
+
+MODULE_AUTHOR("Sergi Granell <xerpi.g.12@gmail.com>, Santiago Herrera");
+MODULE_DESCRIPTION("Nintendo 3DS touchscreen/circlepad driver");
+MODULE_LICENSE("GPL");
+MODULE_ALIAS("platform:" DRIVER_NAME);
