@@ -487,7 +487,7 @@ static void vpxi_irq_worker(struct work_struct *work)
 			spin_unlock_irqrestore(&vpd->lock, flags);
 		}
 
-		if (pending_mask & BIT(cirq)) {
+		if (pending_mask & (1ULL << cirq)) {
 			virtio_config_changed(&vpd->vdev);
 		}
 	}
