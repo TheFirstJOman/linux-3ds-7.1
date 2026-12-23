@@ -17,6 +17,7 @@
 #include "xalloc.h"
 
 #include "modpost.h"
+
 #include "devicetable-offsets.h"
 
 /* We use the ELF typedefs for kernel_ulong_t but bite the bullet and
@@ -107,6 +108,10 @@ typedef struct {
 	__u8 b[16];
 } guid_t;
 
+#ifdef __APPLE__
+#define uuid_t linux3ds_kernel_uuid_t
+#endif
+
 typedef struct {
 	__u8 b[16];
 } uuid_t;
@@ -122,6 +127,10 @@ typedef struct {
  * even potentially has different endianness and word sizes, since
  * we handle those differences explicitly below */
 #include "../../include/linux/mod_devicetable.h"
+
+#ifdef __APPLE__
+#undef uuid_t
+#endif
 
 struct devtable {
 	const char *device_id;
